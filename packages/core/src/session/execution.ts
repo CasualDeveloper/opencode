@@ -159,8 +159,10 @@ export const layer = Layer.effect(
       at: SessionRunner.Position,
       promotable: SessionInbox.Promotable,
     ): Effect.fn.Return<void, SessionRunner.RunError> {
-      const session = yield* store.get(sessionID)
+      // Staging shares this lock, so a drain cannot read through an in-flight snapshot restore.
+      const session = yield* inbox.serialized(sessionID, store.get(sessionID))
       if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
+      if (session.revert) return
       const result = yield* Effect.gen(function* () {
         const subagentJoin = Option.match(yield* Effect.serviceOption(Flag.Service), {
           onNone: () => false,
