@@ -1,4 +1,4 @@
-import { ImageRenderable, InputRenderable, VideoRenderable } from "@opentui/core"
+import { ImageRenderable, InputRenderable, TextareaRenderable, VideoRenderable } from "@opentui/core"
 import type { SessionMessageAssistant, SessionMessageInfo } from "@opencode/client"
 import { expect, test } from "bun:test"
 import { collectSessionMedia, mediaName, viewerMedia } from "../src/component/media/model"
@@ -8,7 +8,6 @@ import { directory, json } from "./fixture/tui-client"
 import { takeDraft } from "../src/component/prompt/draft-stash"
 import type { PromptInfo } from "../src/prompt/history"
 import { copyPlugin } from "./fixture/fixture"
-import { waitForHighlightedFrame } from "./fixture/frame"
 import { descendants, imageFixture, showsHeader, videoFixture } from "./fixture/media"
 
 const hash = "e".repeat(64)
@@ -133,10 +132,18 @@ async function openSession(server: {
         return json({ location, data: [{ id: "fixture", providerID: "fixture", name: "Fixture", variants: [] }] })
       if (info && (rest === "" || rest === "/interrupt")) return json({ data: info })
       if (info && rest === "/inbox") return json({ data: id === session.id ? (server.inbox ?? []) : [] })
+      if (info && rest?.startsWith("/message/")) {
+        const messageID = decodeURIComponent(rest.slice("/message/".length))
+        const rows = id === session.id ? (server.messages as SessionMessageInfo[] | undefined) ?? messages : forkedMessages
+        const message = rows.find((item) => item.id === messageID)
+        return message
+          ? json({ data: message })
+          : json(
+              { _tag: "MessageNotFoundError", sessionID: id, messageID, message: "Message not found" },
+              { status: 404 },
+            )
+      }
       if (info && rest === "/permission") return json({ data: [] })
-      // Showing tool files again reads back the ones the store dropped while they were hidden.
-      const read = (server.messages as SessionMessageInfo[] | undefined)?.find((item) => rest === `/message/${item.id}`)
-      if (read) return json({ data: read })
       if (info && rest === "/wait") return new Response(null, { status: 204 })
       const respond = logged[key]
       if (!respond) return undefined
@@ -147,7 +154,14 @@ async function openSession(server: {
       return response
     },
   })
-  await waitForHighlightedFrame(setup, (frame) => frame.includes("Looked at it"))
+  await setup.ready
+  // Undo needs the user row and its composer; unrelated Markdown highlighting is not a readiness signal.
+  await setup.waitForFrame(
+    (frame) =>
+      frame.includes("What is in [Image 1]") &&
+      !!setup.renderer.root.findDescendantById("msg_shot") &&
+      setup.renderer.currentFocusedEditor instanceof TextareaRenderable,
+  )
   return Object.assign(setup, { calls, capabilities })
 }
 
@@ -191,7 +205,9 @@ async function messageAction(app: App, action: string) {
   app.mockInput.pressEnter()
   await app.waitForFrame((frame) => frame.includes("Jump to message") || frame.includes("Timeline"))
   app.mockInput.pressEnter()
-  await app.waitForFrame((frame) => frame.includes(action))
+  await app.waitForFrame(
+    (frame) => frame.includes(action) && app.renderer.currentFocusedRenderable instanceof InputRenderable,
+  )
   await app.mockInput.typeText(action)
   app.mockInput.pressEnter()
 }
@@ -207,6 +223,7 @@ async function settled(app: App, done: (frame: string) => boolean) {
 // How many times the frame shows the prompt: once in the transcript, twice once it is also back in the composer.
 const shown = (frame: string) => frame.split("What is in [Image 1]").length - 1
 
+// The first fixture pays for importing the full TUI; use the package's 30s budget.
 test("reads transcripts with media refs and loads a ref's bytes before /undo rewinds its message", async () => {
   await using app = await openSession({})
   expect([...app.capabilities.values()]).toEqual(["experimental-media-uri"])
@@ -216,7 +233,7 @@ test("reads transcripts with media refs and loads a ref's bytes before /undo rew
   await undoLast(app)
   await app.waitForFrame((frame) => shown(frame) === 2)
   expect(app.calls).toEqual([`${MEDIA} 200`, `${REVERT} 200`])
-}, 20000)
+}, 30000)
 
 // A pasted image, a directory, and a line range the server read from its own disk, for it to read again.
 test("/undo against a remote server sends the files the server read from its own disk as their sources", async () => {
@@ -266,7 +283,7 @@ async function undoAfterLeaving(input: { inbox: unknown[]; undo: (app: App) => P
   await app.waitForFrame(() => app.calls.length > 0)
   await app.mockInput.typeText("/new")
   app.mockInput.pressEnter()
-  await app.waitForFrame((frame) => !frame.includes("Looked at it"))
+  await app.waitForFrame(() => !app.renderer.root.findDescendantById("msg_shot"))
   media.resolve()
   // The rewind's request is logged on arrival, but the draft is written only once its response is back.
   let draft: PromptInfo | undefined
@@ -387,12 +404,17 @@ async function leaveAndReturn(app: App) {
   // A leader key, since text in the composer would turn a slash command into more text.
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("n")
-  await app.waitForFrame((frame) => !frame.includes("Looked at it"))
+  await app.waitForFrame(() => !app.renderer.root.findDescendantById("msg_shot"))
   await app.mockInput.typeText("/sessions")
   app.mockInput.pressEnter()
   await app.waitForFrame((frame) => frame.includes("Sessions") && frame.includes("Media refs"))
   app.mockInput.pressEnter()
-  await waitForHighlightedFrame(app, (frame) => frame.includes("Looked at it"))
+  await app.waitForFrame(
+    (frame) =>
+      frame.includes("What is in [Image 1]") &&
+      !!app.renderer.root.findDescendantById("msg_shot") &&
+      app.renderer.currentFocusedEditor instanceof TextareaRenderable,
+  )
 }
 
 for (const queued of [false, true]) {
