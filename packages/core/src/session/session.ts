@@ -1,6 +1,8 @@
 export * as Session from "./session.js"
 
-import { DateTime, Effect, Fiber, Scope } from "effect"
+import { DateTime, Deferred, Effect, Fiber, Scope } from "effect"
+import type { Location } from "@opencode/schema/location"
+import { PluginActivation } from "@opencode/plugin/effect/activation"
 import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
 import type { Permission } from "@opencode/schema/permission"
@@ -10,6 +12,7 @@ import { Bus } from "../bus.js"
 import { CodeModeAgents } from "../codemode/agents.js"
 import { Database } from "../database/database.js"
 import { Instance } from "../instance/service.js"
+import { Plugin } from "../plugin/service.js"
 import { ShellResult } from "../shell/result.js"
 import type { Skill } from "../skill.js"
 import {
@@ -21,6 +24,7 @@ import {
   PromptConflictError,
   ShellStartError,
 } from "./error.js"
+import { SessionDoorbell } from "./doorbell.js"
 import { SessionEvent } from "./event.js"
 import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
@@ -28,11 +32,11 @@ import { SessionMessage } from "./message.js"
 import { SessionPrompt } from "./prompt.js"
 import { CodeModeRepl } from "../codemode/repl.js"
 import { SessionRevert } from "./revert.js"
+import { SessionSynthetic } from "./synthetic.js"
 import { SessionShell } from "./shell.js"
 import { SessionSkill } from "./skill.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
-import { SessionSynthetic } from "./synthetic.js"
 
 export const requireOpen = (session: SessionSchema.Info) =>
   CodeModeAgents.isClosedWorker(session.id, session.metadata) || CodeModeAgents.isStopping(session.id)
@@ -58,6 +62,9 @@ export const make = Effect.fn("Session.make")(function* () {
   const admission = yield* SessionInbox.Service
   const fs = yield* FSUtil.Service
   const scope = yield* Scope.Scope
+  const operationTails = new Map<SessionSchema.ID, { readonly wait: Effect.Effect<void> }>()
+  const pluginWaiters = new Map<SessionSchema.ID, Set<Location.Ref>>()
+  const promptPreparations = new Map<SessionSchema.ID, Set<PluginActivation.PromptPreparation>>()
 
   const get = Effect.fn("Session.get")(function* (sessionID: SessionSchema.ID) {
     const session = yield* store.get(sessionID)
@@ -170,54 +177,256 @@ export const make = Effect.fn("Session.make")(function* () {
     (sessionID: SessionSchema.ID, inboxID: SessionMessage.ID) => mutatePending(sessionID, inboxID, admission.queue),
     Effect.uninterruptible,
   )
+  const withSessionReservation = <A, E, R>(
+    sessionID: SessionSchema.ID,
+    operation: (wait: Effect.Effect<void>) => Effect.Effect<A, E, R>,
+  ) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const previous = operationTails.get(sessionID)
+        const done = Deferred.makeUnsafe<void>()
+        const current = { wait: (previous?.wait ?? Effect.void).pipe(Effect.andThen(Deferred.await(done))) }
+        operationTails.set(sessionID, current)
+        return { previous: previous?.wait, done, current }
+      }),
+      (reservation) => operation(reservation.previous ?? Effect.void),
+      (reservation) =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(reservation.done, undefined)
+          if (operationTails.get(sessionID) !== reservation.current) return
+          yield* reservation.current.wait.pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                if (operationTails.get(sessionID) === reservation.current) operationTails.delete(sessionID)
+              }),
+            ),
+            Effect.forkIn(scope),
+          )
+        }),
+    )
+  const withSessionOperation = <A, E, R>(sessionID: SessionSchema.ID, effect: Effect.Effect<A, E, R>) =>
+    withSessionReservation(sessionID, (wait) => wait.pipe(Effect.andThen(effect)))
+  const withPluginWaiter = <A, E, R>(
+    sessionID: SessionSchema.ID,
+    location: Location.Ref,
+    effect: Effect.Effect<A, E, R>,
+  ) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const waiting = pluginWaiters.get(sessionID) ?? new Set<Location.Ref>()
+        waiting.add(location)
+        pluginWaiters.set(sessionID, waiting)
+      }),
+      () => effect,
+      () =>
+        Effect.sync(() => {
+          const waiting = pluginWaiters.get(sessionID)
+          waiting?.delete(location)
+          if (waiting?.size === 0) pluginWaiters.delete(sessionID)
+        }),
+    )
+  const withRevertPlugins = <A, E, R>(
+    sessionID: SessionSchema.ID,
+    operation: (session: SessionSchema.Info) => Effect.Effect<A, E, R>,
+  ) =>
+    Effect.gen(function* () {
+      const session = yield* get(sessionID)
+      return yield* withPluginWaiter(
+        sessionID,
+        session.location,
+        Effect.gen(function* () {
+          yield* Plugin.awaitActivation
+          return yield* admission.serialized(
+            sessionID,
+            Effect.gen(function* () {
+              const latest = yield* get(sessionID)
+              if (
+                latest.location.directory !== session.location.directory ||
+                latest.location.workspaceID !== session.location.workspaceID
+              )
+                return { _tag: "retry" as const }
+              return { _tag: "done" as const, value: yield* operation(latest) }
+            }),
+          )
+        }).pipe(instances.provide(session)),
+      )
+    }).pipe(
+      Effect.repeat({ while: (result): result is { readonly _tag: "retry" } => result._tag === "retry" }),
+      Effect.map((result) => result.value),
+    )
   const prompt = Effect.fn("Session.prompt")(
     (sessionID: SessionSchema.ID, input: PromptRequest, onAccepted?: Effect.Effect<void>) =>
-      Effect.uninterruptibleMask((restore) =>
-        Effect.gen(function* () {
-          const session = yield* get(sessionID)
-          yield* requireOpen(session)
-          const messageID = input.id ?? SessionMessage.ID.create()
-          const admitted = yield* Effect.gen(function* () {
-            const existing = yield* admission.reconcile({
-              id: messageID,
-              sessionID: session.id,
-              type: "user",
-              delivery: input.delivery ?? "steer",
-            })
-            if (existing) return existing
-            // Preparation, the staged revert commit and admission share one acquisition of the session's location
-            // services, so projections see its config whoever called prompt.
-            return yield* Effect.gen(function* () {
-              const item = yield* restore(SessionPrompt.prepare({ session, messageID, input }))
-              return yield* admission.serialized(
+      withSessionReservation(sessionID, (wait) =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const messageID = input.id ?? SessionMessage.ID.create()
+            const checked = yield* restore(
+              admission.serialized(
                 sessionID,
                 Effect.gen(function* () {
+                  const session = yield* get(sessionID)
+                  yield* requireOpen(session)
                   const existing = yield* admission.reconcile({
                     id: messageID,
                     sessionID,
                     type: "user",
-                    delivery: item.delivery,
+                    delivery: input.delivery ?? "steer",
                   })
-                  if (existing) return existing
-                  // Preparation may overlap staging; finalize against the current boundary.
-                  const current = yield* get(sessionID)
-                  if (current.revert) yield* SessionRevert.commit(bus, current)
-                  return yield* admission.admit({ id: messageID, sessionID, item, wake: input.resume !== false })
+                  return { session, existing }
                 }),
-              )
-            }).pipe(
-              instances.provide(session),
-              Effect.provideService(Database.Service, database),
-              Effect.provideService(FSUtil.Service, fs),
+              ),
             )
+            if (checked.existing) {
+              yield* restore(wait)
+              const admitted = yield* restore(
+                admission.serialized(
+                  sessionID,
+                  Effect.uninterruptible(
+                    Effect.gen(function* () {
+                      const session = yield* get(sessionID)
+                      yield* requireOpen(session)
+                      const existing = yield* admission.reconcile({
+                        id: messageID,
+                        sessionID,
+                        type: "user",
+                        delivery: input.delivery ?? "steer",
+                      })
+                      if (!existing) return
+                      if (session.revert) {
+                        const retained = yield* store.survivesRevert({
+                          id: messageID,
+                          sessionID,
+                          boundaryID: session.revert.messageID,
+                        })
+                        if (!retained) return
+                        yield* SessionRevert.commit(bus, session)
+                      }
+                      if (input.resume !== false) yield* execution.poke(sessionID)
+                      if (onAccepted) yield* onAccepted
+                      return existing
+                    }),
+                  ),
+                ),
+              )
+              if (admitted) return admitted
+            }
+            return yield* restore(
+              withPluginWaiter(
+                sessionID,
+                checked.session.location,
+                Effect.gen(function* () {
+                  const reservation: PluginActivation.PromptPreparation = {
+                    active: true,
+                    fiberID: yield* Effect.fiberId,
+                    token: {},
+                    sessionID,
+                    wait,
+                  }
+                  return yield* Effect.acquireUseRelease(
+                    Effect.sync(() => {
+                      const preparations = promptPreparations.get(sessionID) ?? new Set()
+                      preparations.add(reservation)
+                      promptPreparations.set(sessionID, preparations)
+                    }),
+                    () =>
+                      Effect.gen(function* () {
+                        const prepared = yield* restore(
+                          SessionPrompt.prepare({ session: checked.session, messageID, input }),
+                        )
+                        reservation.active = false
+                        yield* restore(wait)
+                        return yield* restore(finalize(prepared))
+                      }).pipe(
+                        instances.provide(checked.session),
+                        Effect.provideService(Database.Service, database),
+                        Effect.provideService(FSUtil.Service, fs),
+                        Effect.provideService(PluginActivation.PromptPreparationCurrent, reservation),
+                      ),
+                    () =>
+                      Effect.sync(() => {
+                        reservation.active = false
+                        const preparations = promptPreparations.get(sessionID)
+                        preparations?.delete(reservation)
+                        if (preparations?.size === 0) promptPreparations.delete(sessionID)
+                      }),
+                  )
+                }),
+              ),
+            )
+            function finalize(prepared: Extract<SessionInbox.Item, { type: "user" }>) {
+              return admission.serialized(
+                sessionID,
+                Effect.uninterruptible(
+                  Effect.gen(function* () {
+                    const session = yield* get(sessionID)
+                    yield* requireOpen(session)
+                    const existing = yield* admission.reconcile({
+                      id: messageID,
+                      sessionID,
+                      type: "user",
+                      delivery: prepared.delivery,
+                    })
+                    if (existing) {
+                      if (!session.revert) {
+                        if (input.resume !== false) yield* execution.poke(sessionID)
+                        if (onAccepted) yield* onAccepted
+                        return existing
+                      }
+                      const retained = yield* store.survivesRevert({
+                        id: messageID,
+                        sessionID,
+                        boundaryID: session.revert.messageID,
+                      })
+                      if (retained) {
+                        yield* SessionRevert.commit(bus, session)
+                        if (input.resume !== false) yield* execution.poke(sessionID)
+                        if (onAccepted) yield* onAccepted
+                        return existing
+                      }
+                    }
+                    // The revert projection silences discarded work. Only the new admission
+                    // can ring again, in that same transaction, never a reconciled retry.
+                    const wake = input.resume !== false
+                    const enqueued = session.revert
+                      ? (yield* bus.publishAll([
+                          [SessionEvent.RevertEvent.Committed, { sessionID, to: session.revert.messageID }],
+                          [
+                            SessionEvent.InboxEnqueued,
+                            { inboxID: messageID, sessionID, item: prepared },
+                            wake ? { commit: () => SessionDoorbell.ring(database.db, sessionID) } : undefined,
+                          ],
+                        ]))[1]
+                      : undefined
+                    const recorded = enqueued
+                      ? SessionInbox.User.make({
+                          id: messageID,
+                          sessionID,
+                          time: { created: DateTime.makeUnsafe(enqueued.created) },
+                          type: "user",
+                          payload: prepared.payload,
+                          delivery: prepared.delivery,
+                        })
+                      : yield* admission.admit({ id: messageID, sessionID, item: prepared, wake })
+                    if (recorded.type !== "user") return yield* new PromptConflictError({ sessionID, messageID })
+                    if (wake) yield* execution.poke(sessionID)
+                    if (onAccepted) yield* onAccepted
+                    return recorded
+                  }),
+                ),
+              )
+            }
           }).pipe(
-            Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
-          )
-          if (input.resume !== false) yield* execution.poke(sessionID)
-          // Checkpoint an accepted handoff before observing cancellation. Prompt preparation above stays interruptible.
-          if (onAccepted) yield* onAccepted
-          return admitted
-        }),
+            Effect.catchTag(
+              "SessionInbox.LifecycleConflict",
+              (error) => new PromptConflictError({ sessionID, messageID: error.id }),
+            ),
+            Effect.catchDefect((defect) =>
+              defect instanceof SessionInbox.LifecycleConflict
+                ? new PromptConflictError({ sessionID, messageID: defect.id })
+                : Effect.die(defect),
+            ),
+          ),
+        ),
       ),
   )
   const shell = Effect.fn("Session.shell")(function* (
@@ -296,9 +505,14 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { id?: SessionMessage.ID; delivery?: SessionInbox.Delivery },
   ) {
-    const session = yield* get(sessionID)
-    yield* requireOpen(session)
-    if (session.revert) yield* SessionRevert.commit(bus, session)
+    yield* admission.serialized(
+      sessionID,
+      Effect.gen(function* () {
+        const session = yield* get(sessionID)
+        yield* requireOpen(session)
+        if (session.revert) yield* SessionRevert.commit(bus, session)
+      }),
+    )
     const inputID = input.id ?? SessionMessage.ID.create()
     const admitted = yield* admission
       .admitCompaction({
@@ -322,8 +536,38 @@ export const make = Effect.fn("Session.make")(function* () {
     yield* execution.resume(sessionID)
   })
   const admitSynthetic = SessionSynthetic.make(store, admission, execution.poke)
-  const synthetic = (sessionID: SessionSchema.ID, input: Omit<Parameters<typeof admitSynthetic>[0], "sessionID">) =>
-    admitSynthetic({ ...input, sessionID })
+  const synthetic = (sessionID: SessionSchema.ID, input: Omit<Parameters<typeof admitSynthetic>[0], "sessionID">) => {
+    const effect = admitSynthetic({ ...input, sessionID })
+    return Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const current = yield* PluginActivation.PromptPreparationCurrent
+        const bridgedPreparation = yield* PluginActivation.PromptPreparationBridged
+        const preparation =
+          current?.active && current.sessionID === sessionID && current.fiberID === (yield* Effect.fiberId)
+            ? current
+            : Array.from(promptPreparations.get(sessionID) ?? []).find(
+                (candidate) => candidate.active && candidate.token === bridgedPreparation,
+              )
+        if (preparation) {
+          yield* restore(preparation.wait)
+          return yield* restore(effect)
+        }
+        const activation = yield* PluginActivation.Current
+        const waiting = pluginWaiters.get(sessionID)
+        const bridged = yield* PluginActivation.Bridged
+        if (
+          activation?.active &&
+          (activation.fiberID === (yield* Effect.fiberId) || bridged === activation.token) &&
+          Array.from(waiting ?? []).some(
+            (location) =>
+              location.directory === activation.directory && location.workspaceID === activation.workspaceID,
+          )
+        )
+          return yield* restore(effect)
+        return yield* restore(withSessionOperation(sessionID, effect))
+      }),
+    )
+  }
   const interrupt = Effect.fn("Session.interrupt")(
     (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) =>
       Effect.uninterruptible(execution.interrupt(sessionID, options)),
@@ -332,45 +576,47 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { messageID: SessionMessage.ID; files?: boolean; beforeRestore?: Effect.Effect<void> },
   ) {
-    const session = yield* get(sessionID)
-    if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
-    // Location selection can initialize plugins; keep it outside the mutation lock.
-    return yield* admission
-      .serialized(
-        sessionID,
+    return yield* withSessionOperation(
+      sessionID,
+      withRevertPlugins(sessionID, (session) =>
         Effect.gen(function* () {
-          const current = yield* get(sessionID)
           if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
           return yield* SessionRevert.stage({
-            session: current,
+            session,
             messageID: input.messageID,
             files: input.files,
             beforeRestore: (input.beforeRestore ?? Effect.void).pipe(
               Effect.andThen(Effect.sync(() => repl.forget(sessionID))),
             ),
-          })
+          }).pipe(Effect.provideService(Database.Service, database), Effect.provideService(Bus.Service, bus))
         }),
-      )
-      .pipe(
-        instances.provide(session),
-        Effect.provideService(Database.Service, database),
-        Effect.provideService(Bus.Service, bus),
-      )
+      ),
+    )
   })
   const clear = Effect.fn("Session.revert.clear")(function* (sessionID: SessionSchema.ID) {
-    const session = yield* get(sessionID)
-    if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
-    yield* SessionRevert.clear(session).pipe(
-      Effect.provideService(Instance.Service, instances),
-      Effect.provideService(Bus.Service, bus),
+    return yield* withSessionOperation(
+      sessionID,
+      withRevertPlugins(sessionID, (session) =>
+        Effect.gen(function* () {
+          if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
+          yield* SessionRevert.clear(session).pipe(Effect.provideService(Bus.Service, bus))
+          return yield* execution.poke(sessionID)
+        }),
+      ),
     )
-    // Work that arrived while reverted rang a muted doorbell; clearing the revert unmutes it.
-    return yield* execution.poke(sessionID)
   })
   const commit = Effect.fn("Session.revert.commit")(function* (sessionID: SessionSchema.ID) {
-    const session = yield* get(sessionID)
-    if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
-    return yield* SessionRevert.commit(bus, session)
+    return yield* withSessionOperation(
+      sessionID,
+      admission.serialized(
+        sessionID,
+        Effect.gen(function* () {
+          const session = yield* get(sessionID)
+          if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
+          return yield* SessionRevert.commit(bus, session)
+        }),
+      ),
+    )
   })
   const revert = { stage, clear, commit }
   const operations = {
