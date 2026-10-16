@@ -359,6 +359,8 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                 files: ctx.payload.files,
                 agents: ctx.payload.agents,
                 skills: ctx.payload.skills,
+                context: ctx.payload.context,
+                selection: ctx.payload.selection,
                 metadata: ctx.payload.metadata,
                 delivery: ctx.payload.delivery,
                 resume: ctx.payload.resume,
@@ -373,6 +375,9 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                       resource: error.messageID,
                     }),
                   ),
+                ),
+                Effect.catchTag("Session.ContextDeliveryError", () =>
+                  Effect.fail(new InvalidRequestError({ message: "Prompt context cannot use queue delivery", field: "delivery" })),
                 ),
                 Effect.catchTags(promptErrors),
                 locationErrors,

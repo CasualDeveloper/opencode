@@ -3083,12 +3083,24 @@ declare module "opencode:plugin" {
     uri: string
   }
 
+  export type PromptInputContext = {
+    id: SessionMessageID
+    text: string
+    description?: string
+    metadata?: Record<string, unknown>
+  }
+
   export type PromptInputFileAttachment = {
     uri: string
     source?: PromptFileSource
     name?: string
     description?: string
     mention?: PromptMention
+  }
+
+  export type PromptInputSelection = {
+    agent: AgentID
+    model: ModelRef
   }
 
   export type PromptInputSkillAttachment = {
@@ -6049,6 +6061,8 @@ declare module "opencode:plugin" {
         files?: PromptInputFileAttachment[]
         agents?: PromptAgentAttachment[]
         skills?: PromptInputSkillAttachment[]
+        context?: PromptInputContext | null
+        selection?: PromptInputSelection | null
         metadata?: Record<string, unknown>
         delivery?: SessionInboxDelivery | null
         resume?: boolean | null
