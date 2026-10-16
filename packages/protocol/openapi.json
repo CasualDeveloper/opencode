@@ -2152,7 +2152,7 @@
             }
           }
         },
-        "description": "Send a user message and start the agent unless resume is false. Returns once the message is queued, not when the agent finishes: wait with POST /api/experimental/session/:sessionID/wait or the session.execution.* events, then read the reply with GET /api/session/:sessionID/message. An archived session is unarchived.",
+        "description": "Send a user message and start the agent unless resume is false. Returns once the message is queued, not when the agent finishes: wait with POST /api/experimental/session/:sessionID/wait or the session.execution.* events, then read the reply with GET /api/session/:sessionID/message. An archived session is unarchived. Optional context is admitted before the user message and requires steer delivery. Selection applies atomically only to a new prompt requested and prepared as steer; queues and same-ID retries do not reapply it.",
         "summary": "Send message",
         "requestBody": {
           "content": {
@@ -2191,6 +2191,26 @@
                     "items": {
                       "$ref": "#/components/schemas/PromptInput.SkillAttachment"
                     }
+                  },
+                  "context": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/PromptInput.Context"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "selection": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/PromptInput.Selection"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "metadata": {
                     "type": "object",
@@ -24596,6 +24616,25 @@
         "required": ["id", "name"],
         "additionalProperties": false
       },
+      "PromptInput.Context": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "text": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "metadata": {
+            "type": "object"
+          }
+        },
+        "required": ["id", "text"],
+        "additionalProperties": false
+      },
       "PromptInput.FileAttachment": {
         "type": "object",
         "properties": {
@@ -24617,6 +24656,19 @@
           }
         },
         "required": ["uri"],
+        "additionalProperties": false
+      },
+      "PromptInput.Selection": {
+        "type": "object",
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/Agent.ID"
+          },
+          "model": {
+            "$ref": "#/components/schemas/Model.Ref"
+          }
+        },
+        "required": ["agent", "model"],
         "additionalProperties": false
       },
       "PromptInput.SkillAttachment": {
