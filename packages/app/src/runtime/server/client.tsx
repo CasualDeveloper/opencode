@@ -89,7 +89,7 @@ function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerS
   const media = createMediaCache(() => transport.api)
   const toolFiles = createToolFileCache(() => transport.api, media)
   const serverKey = ServerConnection.key(server)
-  setMediaBlobLoader(serverKey, (uri) => media.load(uri))
+  setMediaBlobLoader(serverKey, (uri, signal) => media.load(uri, undefined, signal))
   onCleanup(() => {
     setMediaBlobLoader(serverKey, undefined)
     toolFiles.dispose()
