@@ -6685,12 +6685,10 @@ describe("SessionRunnerLLM", () => {
     expect((yield* s.context).filter((message) => message.type === "assistant")).toHaveLength(1)
   })
 
-  scenario("lets a retry hook retry a content-filter finish after partial output", function* (s) {
+  scenario("stops on a content-filter finish after visible text even with a retry hook", function* (s) {
     const hooks = yield* PluginHooks.Service
-    const retries: PluginHooks.Domains["session"]["retry"][] = []
     yield* hooks.register("session", "retry", (event) =>
       Effect.sync(() => {
-        retries.push({ ...event, decision: { ...event.decision } })
         event.decision = { retry: true, delay: 0 }
       }),
     )
@@ -6704,27 +6702,15 @@ describe("SessionRunnerLLM", () => {
         StreamEvent.textStart({ id: "partial" }),
         StreamEvent.textDelta({ id: "partial", text: "Partial" }),
       ),
-      TestLLM.text("Recovered", "content-filter-retry-after-output"),
     )
 
-    yield* s.runPrompt("Blocked after partial output")
-
-    expect(retries).toEqual([
-      expect.objectContaining({
-        sessionID,
-        agent: "build",
-        attempt: 2,
-        decision: { retry: false },
-        error: {
-          type: "provider.content-filter",
-          message: "Provider blocked the response: Output flagged by safety filter.",
-        },
-      }),
-    ])
-    expect(s.requests).toHaveLength(2)
-    expect(s.requests[1]?.messages).toMatchObject([
-      { role: "user", content: [{ type: "text", text: "Blocked after partial output" }] },
-    ])
+    expect(yield* s.runPrompt("Blocked after partial output").pipe(Effect.flip)).toMatchObject({
+      error: {
+        type: "provider.content-filter",
+        message: "Provider blocked the response: Output flagged by safety filter.",
+      },
+    })
+    expect(s.requests).toHaveLength(1)
     const context = yield* s.context
     expect(context).toMatchObject([
       Expected.user("Blocked after partial output"),
@@ -6739,13 +6725,10 @@ describe("SessionRunnerLLM", () => {
         },
         [Expected.text("Partial")],
       ),
-      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
     ])
-    const assistants = context.filter((message) => message.type === "assistant")
-    expect(new Set(assistants.map((message) => message.id)).size).toBe(2)
     const eventTypes = yield* recordedEventTypes(sessionID)
     expect(eventTypes).toContain("session.step.failed.1")
-    expect(eventTypes).toContain("session.retry.scheduled.1")
+    expect(eventTypes).not.toContain("session.retry.scheduled.1")
     yield* replaySessionProjection(sessionID)
     expect(yield* s.context).toMatchObject(context)
   })
@@ -6763,8 +6746,8 @@ describe("SessionRunnerLLM", () => {
       TestLLM.complete(
         { reason: "content-filter" },
         StreamEvent.toolCall({ id: "call-before-filter-retry", name: "echo", input: { text: "settled" } }),
-        StreamEvent.textStart({ id: "refused-tail" }),
-        StreamEvent.textDelta({ id: "refused-tail", text: "Refused tail" }),
+        StreamEvent.reasoningStart({ id: "refused-tail" }),
+        StreamEvent.reasoningDelta({ id: "refused-tail", text: "Refused tail" }),
       ),
       TestLLM.text("Recovered after tool", "content-filter-retry-after-tool"),
     )
@@ -6795,7 +6778,7 @@ describe("SessionRunnerLLM", () => {
           { id: "call-before-filter-retry", name: "echo" },
           { content: [Expected.text("settled")] },
         ),
-        Expected.text("Refused tail"),
+        Expected.reasoning("Refused tail"),
       ]),
       Expected.assistant({ finish: "stop" }, [Expected.text("Recovered after tool")]),
     ])
@@ -7046,13 +7029,8 @@ describe("SessionRunnerLLM", () => {
   for (const failed of [
     { name: "before output", stream: () => Stream.fail(providerUnavailable()) },
     {
-      name: "after output",
-      stream: () =>
-        TestLLM.failAfter(
-          providerUnavailable(),
-          StreamEvent.textStart({ id: "traced-partial" }),
-          StreamEvent.textDelta({ id: "traced-partial", text: "Partial" }),
-        ),
+      name: "during reasoning",
+      stream: () => TestLLM.failAfter(providerUnavailable(), StreamEvent.reasoningStart({ id: "traced-partial" })),
     },
   ])
     scenario(`marks only the retried attempt span with its attempt number ${failed.name}`, function* (s) {
@@ -7242,67 +7220,46 @@ describe("SessionRunnerLLM", () => {
     })
   }
 
-  scenario("retries an incomplete stream cleanly from the prompt when no tool ran", function* (s) {
+  scenario("keeps an interrupted reply for an explicit continuation", function* (s) {
     const failure = incompleteStream()
-    yield* s.admit("Continue partial output")
+    const prefix = "First, open the file.\nThen look for the "
     yield* s.llm.push(
       TestLLM.failAfter(
         failure,
-        StreamEvent.textStart({ id: "partial-rate-limit" }),
-        StreamEvent.textDelta({ id: "partial-rate-limit", text: "Partial" }),
+        StreamEvent.textStart({ id: "answer" }),
+        StreamEvent.textDelta({ id: "answer", text: prefix }),
       ),
     )
-    yield* s.llm.push(TestLLM.text("Recovered", "continued-text"))
 
-    const scheduled = yield* subscribeRetries(s)
-    const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* Queue.take(scheduled)
-    yield* TestClock.adjust("2400 millis")
-    yield* Fiber.join(run)
+    expect(yield* s.runPrompt("Show me how").pipe(Effect.flip)).toBe(failure)
+    expect(s.requests).toHaveLength(1)
+    expect(yield* recordedEventTypes(sessionID)).not.toContain("session.retry.scheduled.1")
+    yield* replaySessionProjection(sessionID)
+    expect(yield* s.context).toMatchObject([
+      Expected.user("Show me how"),
+      Expected.assistant({ finish: "error", error: { type: "provider.invalid-output" } }, [Expected.text(prefix)]),
+    ])
 
+    yield* s.llm.push(TestLLM.text("setting.", "continued-text"))
+    yield* s.runPrompt("continue")
     expect(s.requests).toHaveLength(2)
     expect(s.requests[1]?.messages).toMatchObject([
-      { role: "user", content: [{ type: "text", text: "Continue partial output" }] },
+      { role: "user", content: [{ type: "text", text: "Show me how" }] },
+      { role: "assistant", content: [{ type: "text", text: prefix }] },
+      { role: "user", content: [{ type: "text", text: "continue" }] },
     ])
-    const context = yield* s.context
-    expect(context).toMatchObject([
-      Expected.user("Continue partial output"),
-      Expected.assistant({ finish: "error", error: { type: "provider.invalid-output" } }, [Expected.text("Partial")]),
-      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
-    ])
-    const assistants = context.filter((message) => message.type === "assistant")
-    expect(new Set(assistants.map((message) => message.id)).size).toBe(2)
-    expect(context.some((message) => message.type === "synthetic")).toBe(false)
-    expect(yield* recordedEventTypes(sessionID)).toContain("session.retry.scheduled.1")
-    yield* replaySessionProjection(sessionID)
-    expect(yield* s.context).toMatchObject(context)
   })
 
-  scenario("retries an unknown finish cleanly after observable text when no tool ran", function* (s) {
-    yield* s.admit("Continue unknown finish")
+  scenario("stops on an unknown finish after text supplied at block end", function* (s) {
     yield* s.llm.push([
       StreamEvent.textStart({ id: "unknown-partial" }),
-      StreamEvent.textDelta({ id: "unknown-partial", text: "Partial" }),
-      StreamEvent.textEnd({ id: "unknown-partial" }),
+      StreamEvent.textEnd({ id: "unknown-partial", text: "Partial" }),
       StreamEvent.finish({ reason: "unknown" }),
     ])
-    yield* s.llm.push(TestLLM.text("Recovered", "unknown-continuation"))
-
-    const scheduled = yield* subscribeRetries(s)
-    const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* Queue.take(scheduled)
-    yield* TestClock.adjust("2400 millis")
-    yield* Fiber.join(run)
-
-    expect(s.requests).toHaveLength(2)
-    expect(s.requests[1]?.messages).toMatchObject([
-      { role: "user", content: [{ type: "text", text: "Continue unknown finish" }] },
-    ])
-    expect(yield* s.context).toMatchObject([
-      { type: "user" },
-      Expected.assistant({ finish: "error" }, [Expected.text("Partial")]),
-      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
-    ])
+    expect(yield* s.runPrompt("Continue unknown finish").pipe(Effect.flip)).toMatchObject({
+      error: { type: "provider.invalid-output" },
+    })
+    expect(s.requests).toHaveLength(1)
   })
 
   scenario("retries after a mid-stream rate limit honoring retry-after without partial text", function* (s) {
@@ -7311,7 +7268,7 @@ describe("SessionRunnerLLM", () => {
       TestLLM.failAfter(
         rateLimited(5_000),
         StreamEvent.textStart({ id: "rate-limited-partial" }),
-        StreamEvent.textDelta({ id: "rate-limited-partial", text: "Partial" }),
+        StreamEvent.textDelta({ id: "rate-limited-partial", text: "\n" }),
       ),
     )
     yield* s.llm.push(TestLLM.text("Recovered", "rate-limit-continuation"))
@@ -7331,38 +7288,43 @@ describe("SessionRunnerLLM", () => {
     expect(yield* recordedEventTypes(sessionID)).toContain("session.retry.scheduled.1")
     expect(yield* s.context).toMatchObject([
       Expected.user("Continue after rate limit"),
-      Expected.assistant({ finish: "error", error: { type: "provider.rate-limit" } }, [Expected.text("Partial")]),
+      Expected.assistant({ finish: "error", error: { type: "provider.rate-limit" } }, [Expected.text("\n")]),
       Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
     ])
   })
 
-  scenario("retries after an unrecognized mid-stream provider failure when no tool ran", function* (s) {
+  scenario("keeps visible text and settled work but not incomplete calls on continuation", function* (s) {
     const failure = new AIError({ reason: new UnknownProviderError({ message: "Provider returned error" }) })
     yield* s.admit("Continue after unknown failure")
     yield* s.llm.push(
       TestLLM.failAfter(
         failure,
+        StreamEvent.toolCall({ id: "settled", name: "echo", input: { text: "done" } }),
         StreamEvent.textStart({ id: "unknown-failure-partial" }),
         StreamEvent.textDelta({ id: "unknown-failure-partial", text: "Partial" }),
+        StreamEvent.toolInputStart({ id: "unfinished", name: "echo" }),
+        StreamEvent.toolInputDelta({ id: "unfinished", name: "echo", text: '{"text":' }),
       ),
     )
     yield* s.llm.push(TestLLM.text("Recovered", "unknown-failure-continuation"))
 
-    const scheduled = yield* subscribeRetries(s)
-    const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* Queue.take(scheduled)
-    yield* TestClock.adjust("2400 millis")
-    yield* Fiber.join(run)
-
+    expect(yield* s.resume.pipe(Effect.flip)).toBe(failure)
+    expect(s.requests).toHaveLength(1)
+    yield* s.runPrompt("continue")
     expect(s.requests).toHaveLength(2)
     expect(s.requests[1]?.messages).toMatchObject([
       { role: "user", content: [{ type: "text", text: "Continue after unknown failure" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", id: "settled" },
+          { type: "text", text: "Partial" },
+        ],
+      },
+      { role: "tool", content: [{ type: "tool-result", id: "settled" }] },
+      { role: "user", content: [{ type: "text", text: "continue" }] },
     ])
-    expect(yield* s.context).toMatchObject([
-      Expected.user("Continue after unknown failure"),
-      Expected.assistant({ finish: "error", error: { type: "provider.unknown" } }, [Expected.text("Partial")]),
-      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
-    ])
+    expect(s.executions).toEqual(["done"])
   })
 
   scenario("drops interrupted reasoning and retries cleanly without continuation prompt", function* (s) {
@@ -7494,11 +7456,7 @@ describe("SessionRunnerLLM", () => {
       const scheduled = yield* subscribeRetries(s)
       yield* s.admit("Mix retry paths")
       const failure = incompleteStream()
-      const partial = TestLLM.failAfter(
-        failure,
-        StreamEvent.textStart({ id: "mixed-partial" }),
-        StreamEvent.textDelta({ id: "mixed-partial", text: "Partial" }),
-      )
+      const partial = TestLLM.failAfter(failure, StreamEvent.textStart({ id: "mixed-partial" }))
       // Alternate transparent failures and failures after output until the retry allowance is spent.
       const outcomes = RETRY_GAPS.map((_, index) => (index % 2 === 0 ? Stream.fail(failure) : partial))
       yield* s.llm.push(...outcomes, partial)
@@ -7532,8 +7490,8 @@ describe("SessionRunnerLLM", () => {
     yield* s.llm.always(
       TestLLM.failAfter(
         failure,
-        StreamEvent.textStart({ id: "partial-exhaustion" }),
-        StreamEvent.textDelta({ id: "partial-exhaustion", text: "Partial" }),
+        StreamEvent.reasoningStart({ id: "partial-exhaustion" }),
+        StreamEvent.reasoningDelta({ id: "partial-exhaustion", text: "Partial thought" }),
       ),
     )
 
