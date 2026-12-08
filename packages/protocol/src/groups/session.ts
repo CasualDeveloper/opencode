@@ -387,6 +387,8 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
               "Sending the same ID again returns the original item instead of adding a second one, so retries are safe. Reusing it in another session or for another kind of item fails with 409.",
           }),
           ...PromptInput.Prompt.fields,
+          context: PromptInput.Context.pipe(Schema.optional),
+          selection: PromptInput.Selection.pipe(Schema.optional),
           metadata: Schema.Record(Schema.String, Schema.Unknown)
             .annotate({
               description: "Stored on the message. The model doesn't see it.",
@@ -407,7 +409,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
             identifier: "session.prompt",
             summary: "Send message",
             description:
-              "Send a user message and start the agent unless resume is false. Returns once the message is queued, not when the agent finishes: wait with POST /api/experimental/session/:sessionID/wait or the session.execution.* events, then read the reply with GET /api/session/:sessionID/message.",
+              "Send a user message and start the agent unless resume is false. Returns once the message is queued, not when the agent finishes: wait with POST /api/experimental/session/:sessionID/wait or the session.execution.* events, then read the reply with GET /api/session/:sessionID/message. Optional context is admitted before the user message and requires steer delivery. Selection applies atomically only to a new prompt requested and prepared as steer; queues and same-ID retries do not reapply it.",
           }),
         ),
     )
