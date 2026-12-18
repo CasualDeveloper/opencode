@@ -716,16 +716,9 @@ pub(super) fn take_from_outbox(host: &mut dyn SendFailedHost, id: &str) -> Optio
     Some(s)
 }
 
-/// The write of hand-off `handoff`, waiting for its row: on the lane already, making its request
-/// while the row commits (natively), or to go once it has (a page, whose one thread can't wait).
-/// None when the lane is gone.
+/// Reserve the lane before storage starts, so Undo cannot pass an IndexedDB commit.
 fn hand_over(writer: &opencode_kit::async_task::AsyncQueue<Write>, write: Write, handoff: u32) -> Option<Forward> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let (gate, held) = std::sync::mpsc::sync_channel(1);
-        writer.send(Write::Gated { gate: held, write: Box::new(write) }).ok()?;
-        Some(Forward::Gate { gate, handoff })
-    }
-    #[cfg(target_arch = "wasm32")]
-    Some(Forward::After { writer: writer.clone(), write: Box::new(write), handoff })
+    let (gate, held) = futures_channel::oneshot::channel();
+    writer.send(Write::Gated { gate: held, write: Box::new(write) }).ok()?;
+    Some(Forward { gate, handoff })
 }

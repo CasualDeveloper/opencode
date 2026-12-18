@@ -8,8 +8,8 @@ use std::ops::Range;
 #[cfg(feature = "perf-monitor")]
 use std::sync::Arc;
 
-use opencode_kit::client::PathAttachment;
-use opencode_kit::model::Attachment;
+#[cfg(feature = "perf-monitor")]
+use opencode_kit::{client::PathAttachment, model::Attachment};
 use opencode_kit::servers::ServerKey;
 
 use super::{QUEUE_OPS, QueueHost, leave_edit, leave_edits, machine, park_edit, resume_edit};
@@ -125,21 +125,6 @@ fn draft_is_dirty(app: &App, draft: &machine::Draft) -> bool {
     !draft.entry.text.is_empty()
         || draft_has_content(draft)
         || rune::Tracked::untracked(&app.composer).history_len() != (0, 0)
-}
-
-fn merge_input_draft(
-    text: String,
-    files: Vec<Attachment>,
-    paths: Vec<PathAttachment>,
-) -> machine::Draft {
-    let caret = text.len();
-    machine::Draft {
-        caret,
-        entry: opencode_ui::prompt_history::Entry { text, pills: Vec::new() },
-        files,
-        paths,
-        ..Default::default()
-    }
 }
 
 fn append_shifted_pills(
@@ -600,41 +585,31 @@ pub(super) fn set_parked_draft(app: &mut App, session: &str, draft: machine::Dra
     }
 }
 
-pub(super) fn merge_parked_draft(
-    app: &mut App,
-    session: &str,
-    text: String,
-    files: Vec<Attachment>,
-    paths: Vec<PathAttachment>,
-) {
+pub(super) fn merge_queue_draft(app: &mut App, session: &str, draft: machine::Draft) {
+    if composer_holds_session(app, session) {
+        let mut current = super::composer_draft(app);
+        merge_drafts(&mut current, draft);
+        put_composer_draft(app, current, true, true);
+        if !opencode_ui::style::touch_controls() { app.composer.focused = true; }
+        return;
+    }
     let server = app.checkout.active_untracked().clone();
+    let incoming = ParkedDraft::from_draft(draft);
     if !owns_session_draft(app, session) {
-        let incoming = ParkedDraft::from_draft(merge_input_draft(text, files, paths));
         if parked_has_content(&incoming) {
             app.kernel.slots.get_mut(&QUEUE_OPS).park_draft(server, session, incoming);
         }
         return;
     }
-    let prior = take_parked_draft(app, &server, session);
     if let Some(key) = crate::restore::draft_key(&Route::session(server.clone(), session)) {
-        if let Some(mut prior) = prior {
-            merge_drafts(&mut prior.draft, merge_input_draft(text, files, paths));
-            merge_full_draft_into_restore(app, &server, key, prior);
-            return;
-        }
-        let r = app.kernel.slots.get_mut(&crate::restore::RESTORE);
-        let current = r.draft_text_owned(&key).unwrap_or_default();
-        let merged = machine::merged_text(&current, &text);
-        let has_content = !merged.trim().is_empty() || !files.is_empty() || !paths.is_empty();
-        r.set_draft_text(key.clone(), merged);
-        if has_content && !key.starts_with("draft_") && r.draft_owner(&key).is_none() {
-            r.set_draft_owner(key.clone(), server);
-        }
-        if !files.is_empty() || !paths.is_empty() {
-            let parked = r.parked.entry(key).or_default();
-            parked.files.extend(files.into_iter().map(crate::restore::ParkedFile::loaded));
-            parked.paths.extend(paths);
-        }
+        let merged = match take_parked_draft(app, &server, session) {
+            Some(mut prior) => {
+                merge_parked_drafts(&mut prior, incoming);
+                prior
+            }
+            None => incoming,
+        };
+        merge_full_draft_into_restore(app, &server, key, merged);
     }
 }
 

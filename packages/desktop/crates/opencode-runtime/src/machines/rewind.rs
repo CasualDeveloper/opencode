@@ -43,6 +43,8 @@ impl<D> Default for Rollback<D> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Operation<D = SavedDraft> {
+    /// The previous prompt is outside the loaded window.
+    Previous { boundary: String },
     /// An undelivered prompt has no history to rewind, so it's withdrawn from the inbox instead.
     /// `draft` is its words as the composer takes them, read when it was asked for: the inbox
     /// may drop the prompt before the cancel's answer lands.
@@ -59,7 +61,7 @@ impl<D> Operation<D> {
     /// The boundary its request echoes on the stream (`None`: a clear); a withdrawal echoes none.
     fn echo(&self) -> Option<Option<String>> {
         match self {
-            Operation::Withdraw { .. } => None,
+            Operation::Previous { .. } | Operation::Withdraw { .. } => None,
             Operation::Rewind { message, .. } => Some(Some(message.clone())),
             Operation::Redo { .. } => Some(None),
             Operation::UndoRewind { prior, .. } => Some(prior.clone()),
@@ -125,8 +127,10 @@ pub enum Event<D = SavedDraft> {
     Read(Option<String>),
     /// The stream: a sent prompt committed the revert.
     Committed,
-    /// Prompt `message` left the inbox without being delivered (cancelled).
-    Withdrawn { message: String },
+    /// Exact receipt after cancellation. The draft owns its media by this point.
+    Withdrawn { attempt: Attempt, draft: D },
+    /// Delivery won the cancel; the same writer staged this prompt instead.
+    Rewound { attempt: Attempt, boundary: String, prior: Option<String>, draft: D, restored: D },
 }
 
 #[derive(Debug, PartialEq)]
@@ -231,6 +235,9 @@ impl<D: Clone> SessionRevert<D> {
                     self.echoes.drain(..=at);
                     return Effects::none();
                 }
+                if matches!(&self.state, State::Restored { boundary: current, .. } if Some(current) == boundary.as_ref()) {
+                    return Effects::none();
+                }
                 // A change from elsewhere: the stream is the truth again.
                 self.restored_replaced()
             }
@@ -249,14 +256,26 @@ impl<D: Clone> SessionRevert<D> {
                 }
                 self.restored_replaced()
             }
-            Event::Withdrawn { message } => match &self.state {
-                State::Doubtful { doubt: Doubt::Withdraw { message: m, draft }, .. } if *m == message => {
-                    let draft = draft.clone();
-                    self.state = State::Idle;
-                    Effects::one(Effect::RestoreMessage { message, draft })
-                }
-                _ => Effects::none(),
-            },
+            Event::Withdrawn { attempt, draft } => {
+                let Some(message) = self.withdrawal(attempt) else { return Effects::none() };
+                self.state = State::Idle;
+                Effects::one(Effect::RestoreMessage { message, draft })
+            }
+            Event::Rewound { attempt, boundary, prior, draft, restored } => {
+                if !matches!(&self.state, State::Running { attempt: a, operation: Operation::Previous { .. }, .. } if *a == attempt)
+                    && self.withdrawal(attempt).as_ref() != Some(&boundary) { return Effects::none(); }
+                self.state = State::Restored { attempt, boundary: boundary.clone(), prior, draft: draft.clone() };
+                Effects::one(Effect::Land { attempt, boundary, rolled_back: draft, restored })
+            }
+        }
+    }
+
+    fn withdrawal(&self, attempt: Attempt) -> Option<String> {
+        match &self.state {
+            State::Running { attempt: a, operation: Operation::Withdraw { message, .. }, .. }
+            | State::Doubtful { attempt: a, doubt: Doubt::Withdraw { message, .. }, .. }
+                if *a == attempt => Some(message.clone()),
+            _ => None,
         }
     }
 
@@ -306,7 +325,7 @@ impl<D: Clone> SessionRevert<D> {
                 self.state = State::Restored { attempt, boundary: message, prior, draft };
                 Effects::none()
             }
-            Operation::Redo { .. } | Operation::UndoRewind { .. } => Effects::none(),
+            Operation::Previous { .. } | Operation::Redo { .. } | Operation::UndoRewind { .. } => Effects::none(),
         }
     }
 
@@ -339,6 +358,7 @@ impl<D: Clone> SessionRevert<D> {
                 self.state = State::Doubtful { attempt, doubt: Doubt::Withdraw { message, draft }, due };
                 None
             }
+            Operation::Previous { .. } => None,
             Operation::Redo { rollback } | Operation::UndoRewind { rollback, .. } => Some(rollback),
         };
         Effects::one(Effect::Undo { rollback, why })

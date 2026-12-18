@@ -14,7 +14,6 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use opencode_kit::client::Write;
 use opencode_storage::{self as storage, Storage, StorageOp};
 use rune::Waker;
 
@@ -225,41 +224,17 @@ pub(super) enum Mail {
 }
 
 /// How a hand-off's write waits for its row.
-pub(super) enum Forward {
-    /// It's on the write lane already, making its request; `gate` lets it post once the row is
-    /// durable (or drops it).
-    #[cfg(not(target_arch = "wasm32"))]
-    Gate { gate: std::sync::mpsc::SyncSender<bool>, handoff: u32 },
-    /// It goes to `writer` once the row is durable (a page has one thread: the lane can't wait).
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    After { writer: opencode_kit::async_task::AsyncQueue<Write>, write: Box<Write>, handoff: u32 },
+pub(super) struct Forward {
+    pub gate: futures_channel::oneshot::Sender<bool>,
+    pub handoff: u32,
 }
 
 impl Forward {
-    fn handoff(&self) -> u32 {
-        match self {
-            #[cfg(not(target_arch = "wasm32"))]
-            Forward::Gate { handoff, .. } => *handoff,
-            Forward::After { handoff, .. } => *handoff,
-        }
-    }
-
     /// The row is durable (`true`) or couldn't be saved: the write goes, or never does.
     fn settle(self, saved: bool, to: &str, id: String) {
-        match self {
-            #[cfg(not(target_arch = "wasm32"))]
-            Forward::Gate { gate, handoff } => {
-                if gate.send(saved).is_err() && saved {
-                    // The writer lane dropped while waiting for the row commit: return the prompt
-                    // to Waiting so the next pump sends it on the new writer.
-                    post(to, Mail::NotSent { id, handoff });
-                }
-            }
-            Forward::After { writer, write, handoff } => {
-                if saved && writer.send(*write).is_err() {
-                    post(to, Mail::NotSent { id, handoff });
-                }
-            }
+        if self.gate.send(saved).is_err() && saved {
+            // The writer lane dropped while waiting. The next pump uses the new writer.
+            post(to, Mail::NotSent { id, handoff: self.handoff });
         }
     }
 }
@@ -431,7 +406,7 @@ impl Log {
         }
         let first = s.row == Row::None;
         s.row = Row::Written;
-        let handoff = forward.as_ref().map(Forward::handoff);
+        let handoff = forward.as_ref().map(|f| f.handoff);
         let (to, row_id) = (server.clone(), id.to_owned());
         let done: opencode_storage::Done = Box::new(move |result| match (result, forward) {
             (Ok(()), Some(f)) => {

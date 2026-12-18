@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::client::{Inline, Prepared, Prompt, Server, encode_component, export_filename};
-use crate::model::{self, Delivery, ModelRef, Pending, SessionInfo};
+use crate::model::{self, ModelRef, Pending, SessionInfo};
 use crate::wire_error::{WireError, WireKind};
 
 /// `REVERT_TIMEOUT_MS = 30_000` (`packages/app/src/session/revert.ts`).
@@ -36,6 +36,34 @@ struct FormReplyBody<'a> {
 }
 
 impl Server {
+    /// Walk the server's transcript in wire order. A queued message keeps its
+    /// original ID on delivery, so comparing IDs or sorting by them is incorrect.
+    pub async fn previous_prompt(&self, session: &str, boundary: &str) -> Result<Option<(String, String)>, WireError> {
+        let base = format!("/api/session/{}/message?limit=50", encode_component(session));
+        let mut path = format!("{base}&order=desc");
+        let mut found = false;
+        let started = rune_core::time::Instant::now();
+        loop {
+            let remaining = REVERT_TIMEOUT.checked_sub(started.elapsed()).ok_or_else(|| WireError::new("GET", &path, WireKind::TimedOut))?;
+            let page = self.read_media_refs_within(&path, remaining).await?;
+            let rows = page["data"].as_array().ok_or("Invalid history page")?;
+            for row in rows {
+                if !found {
+                    found = row["id"] == boundary;
+                } else if row["type"] == "user" {
+                    let Some(model::Message::User { id, text }) = model::parse_message(row) else {
+                        return Err("Invalid user message".into());
+                    };
+                    return Ok(Some((id, text.as_cow().into_owned())));
+                }
+            }
+            let Some(cursor) = page["cursor"]["next"].as_str() else { return Ok(None) };
+            let next = format!("{base}&cursor={}", encode_component(cursor));
+            if rows.is_empty() || next == path { return Ok(None); }
+            path = next;
+        }
+    }
+
     /// Runs `command` in the session's directory; the server reports it as `shell.*` events.
     /// Waits until the command finishes (`packages/app/src/composer/submit.ts`), with no 15 s cap.
     pub async fn shell(&self, session: &str, id: Option<&str>, command: &str) -> Result<(), WireError> {
@@ -120,8 +148,16 @@ impl Server {
         self.write_within("POST", &format!("/api/session/{session}/revert/commit"), None, REVERT_TIMEOUT).await.map(|_| ())
     }
 
-    /// Pre-work for sending `prompt` from a staged revert (`composer/submit.ts`): switches agent,
-    /// commits the staged revert, and switches model synchronously on the session lane.
+    /// Prompt selection and any staged revert commit in the same server transaction.
+    pub async fn send_prepared(&self, session: &str, prompt: &Prompt, request: Prepared) -> Result<Option<String>, WireError> {
+        if matches!(request, Prepared::Command(_)) {
+            self.apply_choice(session, prompt).await?;
+        }
+        self.post_prepared(session, prompt, request).await
+    }
+
+    /// Resolve media while the old transcript still owns it. Only commands need
+    /// separate selection writes; prompt admission commits its own revert.
     pub(crate) async fn prepare_from_revert(&self, session: &str, prompt: &Prompt) -> Result<Prepared, WireError> {
         // The reverted message may be the last reference to its media. Read it before
         // committing so the replacement carries its own bytes, like a fresh paste.
@@ -134,22 +170,13 @@ impl Server {
             });
         }
         let request = self.prepare(session, &restored).await;
-        if prompt.delivery != Some(Delivery::Queue)
-            && let Some(agent) = &prompt.agent
-        {
-            self.switch_agent(session, agent).await?;
-        }
-        self.revert_commit(session).await?;
-        if prompt.delivery != Some(Delivery::Queue)
-            && let Some(m) = &prompt.model
-        {
-            self.switch_model(session, m).await?;
+        if prompt.command.is_some() {
+            self.apply_choice(session, prompt).await?;
         }
         Ok(request)
     }
 
-    /// Sends `prompt` from a staged revert (`composer/submit.ts`): switches agent, commits the
-    /// staged revert, switches model, then sends the prompt or command.
+    /// Sends from a staged revert without committing it before admission.
     pub async fn send_from_revert(&self, session: &str, prompt: &Prompt) -> Result<Option<String>, WireError> {
         let request = self.prepare_from_revert(session, prompt).await?;
         self.post_prepared(session, prompt, request).await

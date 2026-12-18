@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use opencode_kit::client::rewrite::{Progress, Replace};
+use opencode_kit::client::rewrite::{Progress, Replace, Withdrawal};
 use opencode_kit::client::{Server, Ticket, TicketKind, Write};
 use opencode_kit::model::{Delivery, InboxItem, InboxRead};
 use opencode_kit::wire_error::WireError;
@@ -82,7 +82,7 @@ impl Runs {
 
 /// Off-thread queue edit or reorder rewrite chain executed via [`execute_rewrite`].
 pub struct RewriteTask {
-    session: String,
+    pub session: String,
     attempt: Attempt,
     operation: Operation,
     run: Arc<Mutex<Run>>,
@@ -98,6 +98,9 @@ pub struct Listing {
 }
 
 impl Listing {
+    pub(super) fn unavailable(read: InboxRead) -> Self {
+        Self { since: read.stamp(), read, items: None }
+    }
     pub(super) async fn fetch(srv: &Server, session: &str, read: InboxRead) -> Self {
         let since = read.stamp();
         let items = srv.inbox_items(session).await.ok();
@@ -122,11 +125,13 @@ impl Listing {
 pub enum QueueJob {
     Rewrite(RewriteTask),
     Restore(super::RestoreTask),
+    Withdraw { session: String, attempt: Attempt, id: String, removed: super::Removed },
     DeferFailed { session: String, attempt: Attempt, now: f64 },
 }
 
 /// Progress update or completion from a [`QueueJob`], applied on the UI thread by [`apply_reply`].
 pub enum QueueReply {
+    Withdrawal { session: String, attempt: Attempt, id: String, removed: super::Removed, result: Result<Withdrawal, WireError> },
     Progress { session: String, attempt: Attempt, progress: Progress },
     Finished {
         session: String,
@@ -147,9 +152,23 @@ pub enum QueueReply {
     },
 }
 
+pub async fn execute_withdrawal(
+    server: Option<&Server>, session: String, attempt: Attempt, id: String, mut removed: super::Removed,
+) -> QueueReply {
+    let result = async {
+        let srv = server.ok_or("Writer disconnected")?;
+        srv.pin_files(&mut removed.files, removed.payload.as_mut()).await?;
+        srv.withdraw(&session, &id).await
+    }.await;
+    QueueReply::Withdrawal { session, attempt, id, removed, result }
+}
+
 /// Executes a [`RewriteTask`] off the UI thread against `srv`.
-pub async fn execute_rewrite(srv: &Server, task: RewriteTask, on_progress: impl Fn(QueueReply) + Send) -> QueueReply {
+pub async fn execute_rewrite(srv: Option<&Server>, task: RewriteTask, on_progress: impl Fn(QueueReply) + Send) -> QueueReply {
     let RewriteTask { session, attempt, operation, run, abort, read } = task;
+    let Some(srv) = srv else {
+        return QueueReply::Finished { session, attempt, ok: false, hidden: Vec::new(), why: None, listed: Listing::unavailable(read) };
+    };
     let run_progress = Arc::clone(&run);
     let session_progress = session.clone();
     let mut progress = move |p: Progress| {
@@ -201,6 +220,38 @@ pub(super) fn retire_cancelled(host: &mut dyn QueueHost, session: &str, hidden: 
 /// Applies a [`QueueReply`] back onto `host` on the UI thread.
 pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply, tx: &mut Tx) {
     match reply {
+        QueueReply::Withdrawal { session, attempt, id, removed, result } => {
+            let Some((current, active)) = host.queue_ops().get(&session).and_then(|q| q.running()) else { return };
+            if current != attempt || active.id() != id { return; }
+            let undo = matches!(active, Operation::Undo { .. });
+            match result {
+                Ok(outcome) => {
+                    if undo { super::dismiss_row(host, &session, Some(tx)); }
+                    if let Some(inbox) = host.inboxes_mut().get_mut(&session) { inbox.remove(&id); }
+                    if outcome == Withdrawal::Withdrawn {
+                        if let Some(sf) = host.send_failed_mut() { super::send_failed::drop_cancelled(sf, &session, &id); }
+                        opencode_kit::model::set_user_files(&id, Vec::new());
+                        if undo {
+                            super::restore::to_composer(host, &session, removed, "", "");
+                        } else {
+                            host.offer_undo_removed(&session, removed);
+                        }
+                    } else {
+                        if let Some(sf) = host.send_failed_mut() { super::send_failed::accept_send(sf, &id); }
+                        host.toast_say(opencode_i18n::t!("rune.sendFailed.alreadySent.title").into(),
+                            opencode_i18n::t!("rune.sendFailed.alreadySent.description").into());
+                    }
+                    host.on_peer_touch();
+                }
+                Err(e) => host.toast_failed_wire(opencode_i18n::t!("rune.queue.changeFailed"), &e),
+            }
+            // Only the receipt above may restore the draft. A later inbox listing
+            // without this ID could mean either cancellation or delivery.
+            let now = host.clock();
+            super::step_queue(host, &session, Event::NoOp { attempt, now });
+            super::sync_queue(host, &session, None);
+            super::after_settle(host, &session, Some(tx));
+        }
         QueueReply::Progress { session, attempt, progress } => queue_progress(host, &session, attempt, progress),
         QueueReply::Finished { session, attempt, ok, hidden, why, listed } => {
             retire_cancelled(host, &session, &hidden);
@@ -234,14 +285,13 @@ pub fn apply_reply(host: &mut dyn QueueHost, reply: QueueReply, tx: &mut Tx) {
     super::transfer::flush(host, tx);
 }
 
-fn item_role(host: &dyn QueueHost, session: &str, id: &str) -> Option<Delivery> {
+fn pending_item<'a>(host: &'a dyn QueueHost, session: &str, id: &str) -> Option<&'a InboxItem> {
     if host.transcripts().get(session).is_some_and(|t| t.contains_id(id)) {
         return None;
     }
     host.inboxes()
         .get(session)
         .and_then(|i| i.items.iter().find(|it| it.id == id))
-        .map(|it| it.delivery)
 }
 
 pub(super) fn run_queue_op(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operation: Operation) {
@@ -254,9 +304,22 @@ pub(super) fn run_queue_op(host: &mut dyn QueueHost, session: &str, attempt: Att
         Operation::Requeue { .. } | Operation::Delete { .. } => Delivery::Steer,
         Operation::Edit(_) | Operation::First { .. } | Operation::Reorder { .. } => unreachable!(),
     };
-    if item_role(host, session, &id) != Some(expected_role) {
+    let Some(item) = pending_item(host, session, &id).filter(|item| item.delivery == expected_role) else {
         let now = host.clock();
         super::step_queue(host, session, Event::NoOp { attempt, now });
+        return;
+    };
+    if !host.is_fixture() && matches!(operation, Operation::Remove { .. } | Operation::Undo { .. } | Operation::Delete { .. }) {
+        let inbox = &host.inboxes()[session];
+        let files = opencode_kit::model::user_files(&id);
+        let removed = super::Removed {
+            text: item.text.clone(),
+            files: if files.is_empty() { item.files.clone() } else { files.to_vec() },
+            delivery: item.delivery,
+            at: inbox.queued().position(|i| i.id == id).unwrap_or(0),
+            payload: opencode_kit::model::inbox_payload(&id),
+        };
+        host.spawn_queue_job(QueueJob::Withdraw { session: s, attempt, id, removed });
         return;
     }
     let write = match &operation {
@@ -333,7 +396,7 @@ pub(super) fn run_queue_op(host: &mut dyn QueueHost, session: &str, attempt: Att
 fn run_rewrite(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operation: Operation) {
     let operation = super::machine::activate(operation, &super::edit::base_rows(host, session));
     match &operation {
-        Operation::Edit(e) if item_role(host, session, &e.original) != Some(Delivery::Queue) => {
+        Operation::Edit(e) if pending_item(host, session, &e.original).is_none_or(|i| i.delivery != Delivery::Queue) => {
             let now = host.clock();
             if host.is_fixture() {
                 super::step_queue(host, session, Event::Failed { attempt, hidden: Vec::new(), why: None, now });
@@ -343,7 +406,7 @@ fn run_rewrite(host: &mut dyn QueueHost, session: &str, attempt: Attempt, operat
             }
             return;
         }
-        Operation::Reorder { kind: ReorderKind::First { id, .. }, .. } if item_role(host, session, id) != Some(Delivery::Queue) => {
+        Operation::Reorder { kind: ReorderKind::First { id, .. }, .. } if pending_item(host, session, id).is_none_or(|i| i.delivery != Delivery::Queue) => {
             let now = host.clock();
             super::step_queue(host, session, Event::NoOp { attempt, now });
             return;

@@ -377,7 +377,9 @@ impl App {
         // Direct sends from a floating/inline comment field launch from that field; otherwise a
         // prompt of only composer quote chips leaves from its first chip, and any other from `"prompt"`.
         let from = origin.launch_from().map_or_else(|| self.composer_launch_from(&wire.display), str::to_owned);
-        let (agent, model) = self.picked_choice();
+        // Capture both halves even when one still matches the last SSE echo. A previous
+        // send can change that session before this prompt reaches its place in the lane.
+        let (agent, model) = if command.is_some() { self.picked_choice() } else { self.prompt_choice() };
         // The server's user message takes this id, so it replaces the local copy below.
         let prompt = Prompt {
             id: Some(opencode_kit::client::message_id()),
@@ -502,7 +504,7 @@ impl App {
         let local = match &*self.source {
             Source::Live { .. } => {
                 let local = prompt.id.clone().unwrap_or_default();
-                // It runs now, so the server applies its switch before it has the prompt.
+                // Track the optimistic choice until the admission or its rejection arrives.
                 self.note_pick(&local, &prompt);
                 let sent = crate::send_failed::Sent::new(&id, &local, crate::prompt_history::Entry::of(&self.composer), self.composer_ext.attach.files.clone(), prompt.attachments.clone(), false).with_prompt(&prompt);
                 let staged = self.session(&id).is_some_and(opencode_kit::model::SessionInfo::has_revert);
@@ -533,9 +535,8 @@ impl App {
                         self.start(&id, tx);
                     }
                 }
-                if staged {
-                    self.commit_staged_revert(&id);
-                }
+                // Only session.revert.committed can discard the staged tail. A write in
+                // the outbox may still be rejected or never reach the server.
                 local
             }
             Source::Fixture => {

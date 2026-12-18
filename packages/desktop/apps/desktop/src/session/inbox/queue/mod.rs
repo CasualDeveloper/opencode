@@ -347,11 +347,6 @@ impl QueueHost for App {
         self.composer_ext.attach.paths.extend(paths);
     }
 
-    fn extend_composer_attachments(&mut self, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
-        self.composer_ext.attach.files.extend(files);
-        self.composer_ext.attach.paths.extend(paths);
-    }
-
     fn set_composer_attachments(&mut self, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
         self.composer_ext.attach.files = files;
         self.composer_ext.attach.paths = paths;
@@ -404,8 +399,8 @@ impl QueueHost for App {
         drafts::set_parked_draft(self, session, draft);
     }
 
-    fn merge_parked_draft(&mut self, session: &str, text: String, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
-        drafts::merge_parked_draft(self, session, text, files, paths);
+    fn merge_queue_draft(&mut self, session: &str, draft: machine::Draft) {
+        drafts::merge_queue_draft(self, session, draft);
     }
 
     fn edit_wire(&self) -> EditWire {
@@ -440,10 +435,6 @@ impl QueueHost for App {
         self.prompt_accepted(session, id)
     }
 
-    fn on_inbox_changed(&mut self, session: &str) {
-        crate::rewind::inbox_changed(self, session);
-    }
-
     fn on_peer_touch(&mut self) {
         crate::windows::peer::touch(self);
     }
@@ -464,6 +455,14 @@ impl QueueHost for App {
     fn spawn_queue_job(&mut self, job: QueueJob) {
         let key = self.checkout.active_untracked().clone();
         match job {
+            QueueJob::Withdraw { session, attempt, id, removed } => {
+                self.session_job(&session.clone(), move |srv| Box::pin(async move {
+                    let reply = run::execute_withdrawal(srv.as_ref(), session, attempt, id, removed).await;
+                    Box::new(move |app: &mut App, tx: &mut Tx| {
+                        crate::servers::runtime::with_server(app, &key, |app| apply_reply(app, reply, tx));
+                    }) as crate::jobs::Apply
+                }));
+            }
             QueueJob::DeferFailed { session, attempt, now } => {
                 self.later(Box::new(move |app: &mut App, tx| {
                     crate::servers::runtime::with_server(app, &key, |app| {
@@ -472,18 +471,18 @@ impl QueueHost for App {
                 }));
             }
             QueueJob::Restore(task) => {
-                self.job_async(move |srv| async move {
-                    let reply = execute_restore(&srv, task).await;
+                self.session_job(&task.session.clone(), move |srv| Box::pin(async move {
+                    let reply = execute_restore(srv.as_ref(), task).await;
                     Box::new(move |app: &mut App, tx: &mut Tx| {
                         crate::servers::runtime::with_server(app, &key, |app| apply_reply(app, reply, tx));
                     }) as crate::jobs::Apply
-                });
+                }));
             }
             QueueJob::Rewrite(task) => {
                 let deliver = self.deliverer();
-                self.job_async(move |srv| async move {
+                self.session_job(&task.session.clone(), move |srv| Box::pin(async move {
                     let progress_key = key.clone();
-                    let reply = execute_rewrite(&srv, task, move |update| {
+                    let reply = execute_rewrite(srv.as_ref(), task, move |update| {
                         let k = progress_key.clone();
                         deliver(Box::new(move |app: &mut App, tx| {
                             crate::servers::runtime::with_server(app, &k, |app| apply_reply(app, update, tx));
@@ -493,7 +492,7 @@ impl QueueHost for App {
                     Box::new(move |app: &mut App, tx: &mut Tx| {
                         crate::servers::runtime::with_server(app, &key, |app| apply_reply(app, reply, tx));
                     }) as crate::jobs::Apply
-                });
+                }));
             }
         }
     }

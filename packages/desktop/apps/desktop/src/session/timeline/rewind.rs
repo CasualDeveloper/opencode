@@ -3,11 +3,13 @@
 pub use opencode_feature_history::rewind::*;
 
 use opencode_kit::client::Write;
+use opencode_kit::client::rewrite::Withdrawal;
 use opencode_kit::model::{Inbox, SessionInfo, Transcript};
 use opencode_kit::servers::ServerKey;
 use opencode_kit::wire_error::WireError;
 use opencode_ui::popup::Menu;
 use rune::Tx;
+use rune::machine::Attempt;
 
 use crate::{App, Source};
 
@@ -41,6 +43,10 @@ impl RewindHost for App {
 
     fn transcript(&self, session: &str) -> Option<&Transcript> {
         self.transcripts.get(session)
+    }
+
+    fn unpack_prompt(&mut self, session: &str, message: &str) {
+        self.unpack_cold_for_revert(session, message);
     }
 
     fn truncate_transcript(&mut self, session: &str, keep: usize) {
@@ -79,6 +85,24 @@ impl RewindHost for App {
 
     fn owns_draft(&self, session: &str) -> bool {
         self.owns_session_draft(session)
+    }
+
+    fn remember_prompt(&mut self, session: &str, draft: SavedDraft) {
+        // History stores only words and pills. Keep media and annotations in a
+        // parked draft as well, without replacing the user's current input.
+        if draft.files.is_empty() && draft.dehydrated.is_empty() && draft.paths.is_empty()
+            && draft.context.is_empty() && draft.quotes.is_empty()
+        {
+            self.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).add(draft.entry, false);
+            return;
+        }
+        let id = crate::tabs::draft_id();
+        let server = crate::servers::runtime::active(self).clone();
+        let dir = self.session(session).map(|i| i.directory.clone()).unwrap_or_else(|| (*self.default_dir).clone());
+        self.tabs.push(crate::tabs::Tab::draft(id.clone(), dir).on(server));
+        self.kernel.slots.get_mut(&crate::prompt_history::PROMPTS).add(draft.entry.clone(), false);
+        App::apply_draft(self, &id, draft);
+        self.save_tabs();
     }
 
     fn capture_draft(&self, session: &str) -> SavedDraft {
@@ -142,6 +166,88 @@ impl RewindHost for App {
 
     fn send_write(&mut self, write: Write) -> bool {
         App::write(self, write)
+    }
+
+    fn pending_send(&self, session: &str, message: &str) -> bool {
+        self.unsent.get(message).is_some_and(|s| s.session == session)
+    }
+
+    fn resolve_withdrawal(&mut self, session: &str, attempt: Attempt, message: String, mut draft: SavedDraft) {
+        use crate::send_failed::{self, SendFailedHost, State};
+        use machine::Event;
+
+        if matches!(self.unsent.state(&message), Some(State::Waiting | State::Failed)) {
+            send_failed::outbox_action(self, &message, "outbox-delete");
+            step_revert(self, session, Event::Withdrawn { attempt, draft });
+            return;
+        }
+        let key = self.checkout.active_untracked().clone();
+        let sid = session.to_owned();
+        let before = self.capture_draft(session);
+        let prior = self.session(session).and_then(|s| s.revert().map(str::to_owned));
+        self.session_job(session, move |server| Box::pin(async move {
+            let result: Result<_, WireError> = async {
+                let server = server.as_ref().ok_or("Writer disconnected")?;
+                draft.pin(server).await?;
+                let outcome = server.withdraw(&sid, &message).await?;
+                if outcome == Withdrawal::Delivered {
+                    server.revert_to(&sid, &message).await?;
+                }
+                Ok(outcome)
+            }.await;
+            Box::new(move |app: &mut App, _: &mut Tx| {
+                crate::servers::runtime::with_server(app, &key, |app| {
+                    match result {
+                        Ok(Withdrawal::Withdrawn) => {
+                            send_failed::drop_cancelled(app, &sid, &message);
+                            app.remove_transcript_echo(&sid, &message);
+                            step_revert(app, &sid, Event::Withdrawn { attempt, draft });
+                        }
+                        Ok(Withdrawal::Delivered) => {
+                            if let Some(inbox) = app.inboxes.get_mut(&sid) { inbox.remove(&message); }
+                            send_failed::accept_send(app, &message);
+                            step_revert(app, &sid, Event::Rewound { attempt, boundary: message, prior, draft: before, restored: draft });
+                        }
+                        Err(error) => app.revert_settled(&sid, attempt.0, Err(error)),
+                    }
+                });
+            }) as crate::jobs::Apply
+        }));
+    }
+
+    fn more_history(&self, session: &str) -> bool {
+        self.pages.more_above(session)
+    }
+
+    fn rewind_previous(&mut self, session: &str, attempt: Attempt, boundary: String) {
+        let key = self.checkout.active_untracked().clone();
+        let sid = session.to_owned();
+        let draft = self.capture_draft(session);
+        self.session_job(session, move |server| Box::pin(async move {
+            let result: Result<_, WireError> = async {
+                let server = server.ok_or("Writer disconnected")?;
+                let previous = server.previous_prompt(&sid, &boundary).await?;
+                if let Some((id, _)) = &previous {
+                    if server.fetch_session(&sid).await?.revert() != Some(&boundary) {
+                        return Err("Revert boundary changed while reading history".into());
+                    }
+                    server.revert_to(&sid, id).await?;
+                }
+                Ok(previous)
+            }.await;
+            Box::new(move |app: &mut App, _: &mut Tx| {
+                crate::servers::runtime::with_server(app, &key, |app| match result {
+                    Ok(Some((id, text))) => {
+                        let restored = draft_from_message(app, &id, &text);
+                        step_revert(app, &sid, machine::Event::Rewound {
+                            attempt, boundary: id, prior: Some(boundary), draft, restored,
+                        });
+                    }
+                    Ok(None) => app.revert_settled(&sid, attempt.0, Ok(())),
+                    Err(error) => app.revert_settled(&sid, attempt.0, Err(error)),
+                });
+            }) as crate::jobs::Apply
+        }));
     }
 
     fn status_text(&self) -> &str {

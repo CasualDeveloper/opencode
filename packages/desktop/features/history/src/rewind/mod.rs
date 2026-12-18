@@ -11,6 +11,7 @@
 //! it go.
 
 pub mod machine;
+mod recovery;
 pub mod limit_recall;
 
 use std::cell::RefCell;
@@ -32,7 +33,7 @@ use session_view::palette::Pal;
 
 pub use session_view::composer::history::Entry;
 
-use machine::{Doubt, Effect, Event, Operation, Rollback, SessionRevert, State};
+use machine::{Effect, Event, Operation, Rollback, SessionRevert, State};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SavedDraft {
@@ -45,27 +46,6 @@ pub struct SavedDraft {
     /// The staged code-context cards the draft carries, which a rewind must not drop.
     pub context: Vec<ContextFile>,
     pub quotes: Vec<PromptComment>,
-}
-
-impl SavedDraft {
-    /// The same words, pills, files, paths, context and quotes, wherever the caret is.
-    pub fn same_words(&self, other: &SavedDraft) -> bool {
-        self.entry == other.entry
-            && self.files == other.files
-            && self.dehydrated == other.dehydrated
-            && self.paths == other.paths
-            && self.context == other.context
-            && self.quotes == other.quotes
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entry.text.trim().is_empty()
-            && self.files.is_empty()
-            && self.dehydrated.is_empty()
-            && self.paths.is_empty()
-            && self.context.is_empty()
-            && self.quotes.is_empty()
-    }
 }
 
 /// The Rewound toast's Undo: the server, session and rewind (`attempt`) it undoes.
@@ -116,6 +96,7 @@ pub trait RewindHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn session(&self, session: &str) -> Option<&SessionInfo>;
     fn set_session_revert(&mut self, session: &str, revert: Option<String>);
     fn transcript(&self, session: &str) -> Option<&Transcript>;
+    fn unpack_prompt(&mut self, session: &str, message: &str);
     /// Truncates `session`'s loaded hot messages to `keep`, recording the edit when shortened.
     fn truncate_transcript(&mut self, session: &str, keep: usize);
     fn inbox(&self, session: &str) -> Option<&Inbox>;
@@ -132,6 +113,7 @@ pub trait RewindHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn owns_draft(&self, _session: &str) -> bool { true }
     fn capture_draft(&self, session: &str) -> SavedDraft;
     fn apply_draft(&mut self, session: &str, draft: SavedDraft);
+    fn remember_prompt(&mut self, session: &str, draft: SavedDraft);
     fn exit_shell(&mut self) {}
     fn mention_title(&self, _session_id: &str) -> Option<String> { None }
     fn resolve_skill_id(&self, _name_or_id: &str) -> Option<&str> { None }
@@ -141,6 +123,10 @@ pub trait RewindHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn assistive(&self) -> bool { false }
     fn clear_playback(&mut self, _session: &str) {}
     fn send_write(&mut self, _write: Write) -> bool { false }
+    fn pending_send(&self, session: &str, message: &str) -> bool;
+    fn resolve_withdrawal(&mut self, session: &str, attempt: Attempt, message: String, draft: SavedDraft);
+    fn more_history(&self, session: &str) -> bool;
+    fn rewind_previous(&mut self, session: &str, attempt: Attempt, boundary: String);
     fn status_text(&self) -> &str { "" }
     fn format_wire_error(&self, err: &WireError) -> String { err.to_string() }
     fn touch_peer(&mut self) {}
@@ -185,19 +171,21 @@ pub fn visible_user_ids(host: &dyn RewindHost, session: &str) -> Vec<String> {
 /// before the session's boundary, an undelivered one in the inbox included (which Undo withdraws).
 fn undo_target(host: &dyn RewindHost, session: &str) -> Option<String> {
     let boundary = host.session(session).and_then(SessionInfo::revert);
-    let waiting = host
-        .inbox(session)
-        .into_iter()
-        .flat_map(|i| i.items.iter().map(|i| i.id.as_str()))
-        .rfind(|id| boundary.is_none_or(|b| *id < b));
-    if let Some(id) = waiting { return Some(id.to_owned()); }
-    with_latest_user_id(host, session, |l| l.map(str::to_owned))
+    // Queued IDs are not transcript positions. A second Undo walks the
+    // predecessors of the staged boundary, not the queue behind it.
+    if boundary.is_none() && let Some(item) = host.inbox(session).and_then(|i| i.items.last()) {
+        return Some(item.id.clone());
+    }
+    let transcript = host.transcript(session)?;
+    if boundary.is_some_and(|id| !transcript.contains_id(id)) { return None; }
+    with_latest_user_id(host, session, |id| id.map(str::to_owned))
 }
 
 /// Whether `/undo` and `⌘K → Undo` are enabled on the open session.
 pub fn can_undo_session(host: &dyn RewindHost) -> bool {
     let Some(id) = host.active_session_id() else { return false };
-    can_rewind_session(host, id) && !host.rewind().busy_on(host.rewind_server(), id) && undo_target(host, id).is_some()
+    can_rewind_session(host, id) && !host.rewind().busy_on(host.rewind_server(), id)
+        && (undo_target(host, id).is_some() || (host.more_history(id) && host.session(id).is_some_and(SessionInfo::has_revert)))
 }
 
 /// Whether `/redo` and `⌘K → Redo` are enabled on the open session.
@@ -252,6 +240,7 @@ pub fn rewind_to(host: &mut dyn RewindHost, session: &str, message_id: &str, _tx
         step_revert(host, session, Event::Requested { operation, now });
         return;
     }
+    host.unpack_prompt(session, message_id);
     let Some(body) = host.transcript(session).and_then(|t| {
         t.messages.iter().find_map(|m| match m {
             Message::User { id, text } if id == message_id => Some(text.as_cow().into_owned()),
@@ -261,6 +250,13 @@ pub fn rewind_to(host: &mut dyn RewindHost, session: &str, message_id: &str, _tx
         return;
     };
 
+    // An optimistic first prompt has a row before it has an inbox echo.
+    if host.pending_send(session, message_id) {
+        let draft = draft_from_message(host, message_id, &body);
+        let operation = Operation::Withdraw { message: message_id.to_owned(), draft };
+        let now = host.clock();
+        return step_revert(host, session, Event::Requested { operation, now });
+    }
     let prior = session_revert_owned(host, session);
     let owns = host.owns_draft(session);
     let prior_draft = if owns { host.capture_draft(session) } else { SavedDraft::default() };
@@ -285,8 +281,16 @@ pub fn rewind_to(host: &mut dyn RewindHost, session: &str, message_id: &str, _tx
 /// or withdraws it when it's still undelivered (`revert-machine.ts` `undo.requested`).
 pub fn undo_last(host: &mut dyn RewindHost, tx: &mut Tx) -> bool {
     let Some(session) = host.active_session_id().map(str::to_owned) else { return false };
-    if host.rewind().busy_on(host.rewind_server(), &session) { return false; }
-    let Some(last) = undo_target(host, &session) else { return false };
+    if host.rewind().busy_on(host.rewind_server(), &session) {
+        return false;
+    }
+    let Some(last) = undo_target(host, &session) else {
+        if !can_rewind_session(host, &session) || !host.more_history(&session) { return false; }
+        let Some(boundary) = session_revert_owned(host, &session) else { return false };
+        let now = host.clock();
+        step_revert(host, &session, Event::Requested { operation: Operation::Previous { boundary }, now });
+        return true;
+    };
     rewind_to(host, &session, &last, tx);
     true
 }
@@ -334,7 +338,7 @@ pub fn undo_rewind(host: &mut dyn RewindHost, undo: UndoRewind, _tx: &mut Tx) {
 }
 
 /// Steps `session`'s revert machine on the currently checked-out server and carries out what it says.
-fn step_revert(host: &mut dyn RewindHost, session: &str, event: Event) {
+pub fn step_revert(host: &mut dyn RewindHost, session: &str, event: Event) {
     let key = (host.rewind_server().to_owned(), session.to_owned());
     let effects = host.rewind_mut().sessions.entry(key).or_default().step(event);
     for effect in effects {
@@ -347,7 +351,11 @@ fn revert_effect(host: &mut dyn RewindHost, session: &str, effect: Effect) {
     match effect {
         Effect::Run { attempt, operation } => {
             let write = match &operation {
-                Operation::Withdraw { message, .. } => Write::Cancel { session: session.to_owned(), item: message.clone() },
+                Operation::Previous { boundary } => return host.rewind_previous(session, attempt, boundary.clone()),
+                Operation::Withdraw { message, draft } => {
+                    if host.is_simulated() { return step_revert(host, session, Event::Succeeded { attempt }); }
+                    return host.resolve_withdrawal(session, attempt, message.clone(), draft.clone());
+                }
                 Operation::Rewind { message, .. } => Write::RevertStage { session: session.to_owned(), message: message.clone(), settle: true },
                 Operation::Redo { .. } | Operation::UndoRewind { prior: None, .. } => Write::RevertClear(session.to_owned()),
                 Operation::UndoRewind { prior: Some(prior), .. } => Write::RevertStage { session: session.to_owned(), message: prior.clone(), settle: false },
@@ -378,11 +386,21 @@ fn revert_effect(host: &mut dyn RewindHost, session: &str, effect: Effect) {
             let why = why.split_once(": ").map_or(why.as_str(), |(_, why)| why).to_owned();
             host.toast_fail(opencode_i18n::t!("common.requestFailed").to_owned(), why);
         }
-        // `revert.ts` `restore`: the withdrawn prompt replaces the draft.
+        // Never replace words entered while the writer was resolving a cancellation.
         Effect::RestoreMessage { message, draft } => {
             if let Some(inbox) = host.inbox_mut(session) { inbox.remove(&message); }
             model::set_user_files(&message, Vec::new());
-            if host.owns_draft(session) { host.exit_shell(); host.apply_draft(session, draft); }
+            if host.owns_draft(session) {
+                let mut current = host.capture_draft(session);
+                // A rejection may already have restored this same outbox entry.
+                if !current.same_words(&draft) {
+                    host.exit_shell();
+                    current.append(draft);
+                    host.apply_draft(session, current);
+                }
+            } else {
+                host.remember_prompt(session, draft);
+            }
         }
         Effect::RestoreDraft { draft } if host.owns_draft(session) => host.apply_draft(session, draft),
         Effect::RestoreDraft { .. } => {}
@@ -393,6 +411,8 @@ fn revert_effect(host: &mut dyn RewindHost, session: &str, effect: Effect) {
             if host.owns_draft(session) && host.capture_draft(session).same_words(&rolled_back) {
                 host.exit_shell();
                 host.apply_draft(session, restored);
+            } else {
+                host.remember_prompt(session, restored);
             }
             let server = host.rewind_server().to_owned();
             let _ = host.toast_rewound(UndoRewind { server, session: session.to_owned(), attempt });
@@ -434,13 +454,11 @@ pub fn revert_timeouts(host: &mut dyn RewindHost, tx: &mut Tx) -> bool {
 
 pub fn set_session_revert(host: &mut dyn RewindHost, session: &str, revert: Option<String>) { host.set_session_revert(session, revert); }
 
-/// Commits a staged revert locally right before sending a new prompt (`composer/submit.ts`),
-/// so the reverted tail is dropped and the new prompt isn't hidden behind the old boundary.
+/// Apply the confirmed boundary in transcript order. Pending IDs are not history positions.
 pub fn commit_staged_revert(host: &mut dyn RewindHost, session: &str) -> bool {
     let Some(boundary) = session_revert_owned(host, session) else { return false };
     host.set_session_revert(session, None);
     step_revert(host, session, Event::Committed);
-    if let Some(inbox) = host.inbox_mut(session) { inbox.retain_items(|i| i.id < boundary); }
     if let Some(keep) = host.transcript(session).map(|t| t.visible_len(Some(&boundary))) {
         host.truncate_transcript(session, keep);
     }
@@ -508,22 +526,6 @@ pub fn read_sessions(host: &mut dyn RewindHost) {
         .collect();
     for (sid, revert) in doubtful {
         step_revert(host, &sid, Event::Read(revert));
-    }
-}
-
-/// `sid`'s inbox changed: a withdrawal whose cancel failed, whose prompt left the inbox without
-/// reaching the transcript, was cancelled after all.
-pub fn inbox_changed(host: &mut dyn RewindHost, sid: &str) {
-    let Some(State::Doubtful { doubt: Doubt::Withdraw { message, .. }, .. }) =
-        host.rewind().get_session(host.rewind_server(), sid).map(|r| &r.state)
-    else {
-        return;
-    };
-    let message = message.clone();
-    let queued = host.inbox(sid).is_some_and(|i| i.items.iter().any(|i| i.id == message));
-    let delivered = host.transcript(sid).is_some_and(|t| t.messages.iter().any(|m| m.id() == message));
-    if !queued && !delivered {
-        step_revert(host, sid, Event::Withdrawn { message });
     }
 }
 

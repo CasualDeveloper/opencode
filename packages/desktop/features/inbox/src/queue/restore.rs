@@ -10,7 +10,7 @@ use opencode_kit::wire_error::WireError;
 use serde_json::Value;
 
 use super::QueueHost;
-use super::machine::Effect;
+use super::machine::Draft;
 use super::run::{Listing, QueueJob, QueueReply};
 use crate::send_failed::{self, SendFailedHost};
 
@@ -65,7 +65,7 @@ pub(crate) fn retire_restores(host: &mut dyn SendFailedHost) -> bool {
 
 /// Off-thread re-admission of a [`Removed`] prompt, run with [`execute_restore`].
 pub struct RestoreTask {
-    session: String,
+    pub session: String,
     id: String,
     removed: Removed,
     read: InboxRead,
@@ -104,8 +104,11 @@ pub fn unwithdraw(host: &mut dyn QueueHost, session: &str, removed: Removed) {
 }
 
 /// Runs a [`RestoreTask`] against `srv` off the UI thread.
-pub async fn execute_restore(srv: &Server, task: RestoreTask) -> QueueReply {
+pub async fn execute_restore(srv: Option<&Server>, task: RestoreTask) -> QueueReply {
     let RestoreTask { session, id, removed, read, mut guard } = task;
+    let Some(srv) = srv else {
+        return QueueReply::Restored { session, id, result: Err(None), guard, listed: Listing::unavailable(read), removed };
+    };
     let body = match &removed.payload {
         Some(payload) => opencode_kit::client::rewrite::readmission(&session, payload, removed.delivery.as_str()),
         None => {
@@ -164,8 +167,21 @@ fn put_back(host: &mut dyn QueueHost, session: &str, item: InboxItem, at: usize)
 }
 
 /// The words and files go back into `session`'s composer.
-fn to_composer(host: &mut dyn QueueHost, session: &str, removed: Removed, title: &str, description: &str) {
-    let _ = super::edit::apply_draft_effect(host, session, Effect::Merge { text: removed.text, files: removed.files, paths: Vec::new() });
+pub(super) fn to_composer(host: &mut dyn QueueHost, session: &str, removed: Removed, title: &str, description: &str) {
+    let draft = match removed.payload {
+        Some(payload) => {
+            let mut draft = super::edit::payload_draft(&payload);
+            if let Some((display, comments)) = opencode_kit::quote::parse_metadata(&payload["metadata"]) {
+                draft.entry.text = display;
+                draft.caret = draft.entry.text.len();
+                draft.quotes = comments;
+            }
+            if draft.files.is_empty() { draft.files = removed.files; }
+            draft
+        }
+        None => Draft::returned(removed.text, removed.files),
+    };
+    host.merge_queue_draft(session, draft);
     if !title.is_empty() {
         host.toast_say(title.into(), description.into());
     }

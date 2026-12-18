@@ -76,6 +76,10 @@ impl WireError {
         self.session_not_found && matches!(self.kind, WireKind::Status { status: 404, .. })
     }
 
+    pub fn is_message_not_found(&self) -> bool {
+        matches!(&self.kind, WireKind::Status { status: 404, tag: Some(tag), .. } if tag == "MessageNotFoundError")
+    }
+
     /// The server's own explanation, when it sent one.
     pub fn message(&self) -> Option<&str> {
         match &self.kind {

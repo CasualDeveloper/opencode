@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::Duration;
 
-use opencode_kit::client::Server;
+use opencode_kit::async_task::{BoxFuture, try_block_on_ready};
+use opencode_kit::client::{Server, Write};
 use rune::Tx;
 use rune::time::Instant;
 
@@ -200,6 +201,26 @@ impl App {
     /// (expires immediately when `refit` drops or replaces the half, without swapping checkouts).
     pub(crate) fn server_jobs_token(&self) -> Weak<()> {
         Arc::downgrade(&self.jobs.server.alive)
+    }
+
+    /// Reserve the session lane before the first read of a compound mutation.
+    pub(crate) fn session_job(&self, session: &str, work: impl FnOnce(Option<Server>) -> BoxFuture<'static, Apply> + Send + 'static) {
+        let deliver = self.deliverer();
+        let write = Write::SessionJob {
+            session: session.to_owned(),
+            run: Box::new(move |server| Box::pin(async move { deliver(work(server).await) })),
+        };
+        let unsent = match &*self.source {
+            Source::Live { writes: Some(tx), allow_send: true, .. } => match tx.send(write) {
+                Ok(()) => return,
+                Err(err) => err.0,
+            },
+            _ => write,
+        };
+        // With no server the work returns a failure reply without awaiting I/O.
+        if let Write::SessionJob { run, .. } = unsent {
+            try_block_on_ready(run(None)).expect("disconnected session job must settle immediately");
+        }
     }
 
     /// Runs synchronous `work` against the live server after `delay`, as a pure-CPU timer.
