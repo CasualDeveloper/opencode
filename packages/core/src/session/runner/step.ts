@@ -341,6 +341,7 @@ export const make = Effect.gen(function* () {
         const retry =
           llmFailure &&
           llmError &&
+          !recorded.hasVisibleText &&
           llmFailure.reason._tag !== "ContextOverflow" &&
           llmFailure.reason._tag !== "PayloadTooLarge" &&
           llmFailure.reason._tag !== "MediaLimit"
