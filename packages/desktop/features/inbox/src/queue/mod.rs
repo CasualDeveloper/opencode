@@ -138,8 +138,6 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn composer_paths(&self) -> &[PathAttachment];
     /// Restores path attachments back onto the composer (e.g. when admission fails).
     fn extend_composer_paths(&mut self, paths: Vec<PathAttachment>);
-    /// Appends file and path attachments onto the composer (e.g. undo / failed edit merge).
-    fn extend_composer_attachments(&mut self, files: Vec<Attachment>, paths: Vec<PathAttachment>);
     /// Replaces staged composer file and path attachments (e.g. edit load/restore).
     fn set_composer_attachments(&mut self, files: Vec<Attachment>, paths: Vec<PathAttachment>);
     /// Selection context items currently staged on the composer.
@@ -166,10 +164,8 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn set_parked_draft(&mut self, session: &str, draft: machine::Draft) {
         let _ = (session, draft);
     }
-    /// Merges text and attachments into the saved/parked draft of a non-shown `session`.
-    fn merge_parked_draft(&mut self, session: &str, text: String, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
-        let _ = (session, text, files, paths);
-    }
+    /// Merges a returned prompt, including mention ranges, into its original session.
+    fn merge_queue_draft(&mut self, session: &str, draft: machine::Draft);
     /// Encodes current composer mentions into wire fields for confirming an edited queued prompt.
     fn edit_wire(&self) -> EditWire;
 
@@ -413,7 +409,7 @@ pub fn step_queue(host: &mut dyn QueueHost, session: &str, event: Event) {
             ),
             Effect::Reverted => host.toast_say(opencode_i18n::t!("session.queue.reverted").into(), String::new()),
             Effect::UndoShell => host.toast_say(opencode_i18n::t!("session.queue.undoShell").into(), String::new()),
-            Effect::Load(_) | Effect::Park(_) | Effect::Resume(_) | Effect::Restore(_) | Effect::Merge { .. } => {}
+            Effect::Load(_) | Effect::Park(_) | Effect::Resume(_) | Effect::Restore(_) | Effect::Merge(_) => {}
         }
     }
     let now_busy = host.queue_ops().get(session).is_some_and(machine::Queue::busy);
@@ -526,7 +522,7 @@ fn poll_timers_inner(host: &mut dyn QueueHost, tx: &mut Tx, arm_wake: bool) -> b
     for session in due {
         let running = host.queue_ops().get(&session).and_then(|q| q.running()).map(|(a, o)| (a, o.clone()));
         let (stage, hidden) = match &running {
-            Some((_, Operation::Undo { .. })) => (Stage::Committed, Vec::new()),
+            Some((_, Operation::Undo { .. } | Operation::Remove { .. } | Operation::Delete { .. })) => (Stage::Committed, Vec::new()),
             Some((attempt, _)) => host.queue_runs().progress(&session, *attempt),
             None => (Stage::Running, Vec::new()),
         };

@@ -986,6 +986,22 @@ pub struct PromptInputSkillAttachment {
     pub mention: Option<PromptMention>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PromptInputContext {
+    pub id: SessionMessageID,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<IndexMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PromptInputSelection {
+    pub agent: AgentID,
+    pub model: ModelRef,
+}
+
 /// Input of `Client::session_prompt`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionPromptInput {
@@ -995,6 +1011,8 @@ pub struct SessionPromptInput {
     pub files: Option<Vec<PromptInputFileAttachment>>,
     pub agents: Option<Vec<PromptAgentAttachment>>,
     pub skills: Option<Vec<PromptInputSkillAttachment>>,
+    pub context: Option<Option<PromptInputContext>>,
+    pub selection: Option<Option<PromptInputSelection>>,
     pub metadata: Option<IndexMap<String, serde_json::Value>>,
     pub delivery: Option<Option<SessionInboxDelivery>>,
     pub resume: Option<Option<bool>>,

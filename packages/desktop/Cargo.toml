@@ -144,6 +144,7 @@ rune-sha = { git = "https://github.com/anomalyco/rune", rev = "14253dbdd7c22205a
 rune-toml = { git = "https://github.com/anomalyco/rune", rev = "14253dbdd7c22205a96568c876c78cad1c5bb4f3" }
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "14253dbdd7c22205a96568c876c78cad1c5bb4f3", default-features = false }
 base64 = "0.23"
+futures-channel = "0.3"
 polling = "3.11"
 rustc-hash = "2"
 # Objects keep their keys in the order they arrive, as JavaScript's do: a tool's arguments list as

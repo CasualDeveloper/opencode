@@ -206,6 +206,9 @@ impl RewindState {
             match &rev.state {
                 rewind_m::State::Idle => {}
                 rewind_m::State::Running { operation, .. } => match operation {
+                    rewind_m::Operation::Previous { boundary } => {
+                        total = total.saturating_add(boundary.capacity());
+                    }
                     rewind_m::Operation::Withdraw { message, draft } => {
                         total = total
                             .saturating_add(message.capacity())

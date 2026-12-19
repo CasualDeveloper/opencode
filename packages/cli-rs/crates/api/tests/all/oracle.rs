@@ -56,6 +56,8 @@ async fn requests_match_the_typescript_client() {
             files: None,
             agents: None,
             skills: None,
+            context: None,
+            selection: None,
             metadata: Some(indexmap::IndexMap::from([("k".to_owned(), json!(1))])),
             delivery: None,
             resume: Some(None),

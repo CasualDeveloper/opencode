@@ -257,7 +257,12 @@ pub enum Request {
     Children(String),
 }
 
+pub type SessionJob = Box<dyn FnOnce(Option<super::Server>) -> crate::async_task::BoxFuture<'static, ()> + Send>;
+
 pub enum Write {
+    /// One compound mutation. Its reads, writes and compensation share the
+    /// session's lane; control requests can still interrupt a running session.
+    SessionJob { session: String, run: SessionJob },
     Prompt { session: String, text: String },
     /// A permission's reply. Once the server takes it, `Incoming::RequestReplied`
     /// follows (also for `Form` and
@@ -331,8 +336,7 @@ pub enum Write {
     RevertClear(String),
     /// Commits a staged revert (`POST /api/session/:id/revert/commit`).
     RevertCommit(String),
-    /// Sends `prompt` while `session` has a staged revert, committing the revert after the agent
-    /// switch and before the model switch and admission, as Desktop's `composer/submit.ts` does.
+    /// Pins the reverted prompt's media before submitting the replacement.
     SendFromRevert { session: String, prompt: Prompt },
     /// Forks `session` before `before` (`POST /api/session/:id/fork`); tracked, it settles with
     /// the session it made.
@@ -343,8 +347,7 @@ pub enum Write {
     /// `write` (a prompt's), held on the write lane until `gate` says the outbox row that keeps it
     /// is durable. The lane makes the request meanwhile (reads only, nothing changes on the
     /// server), sends it on `true` and drops it on `false` (the app hears why from its storage).
-    #[cfg(not(target_arch = "wasm32"))]
-    Gated { gate: std::sync::mpsc::Receiver<bool>, write: Box<Write> },
+    Gated { gate: futures_channel::oneshot::Receiver<bool>, write: Box<Write> },
     /// `StartAs` in a new worktree of `project` (Desktop's `createWorktree`): `POST /api/worktree`
     /// from the checkout `from`, on `branch` or its current one, then the session in the
     /// worktree it made. `Incoming::WorktreeCreated` follows the worktree, then
@@ -375,7 +378,6 @@ impl Write {
             | Self::CancelForm { session, .. }
             | Self::SaveSecretForm { session, .. } => WriteLane::Control(session.clone()),
             Self::Tracked { write, .. } => write.lane(),
-            #[cfg(not(target_arch = "wasm32"))]
             Self::Gated { write, .. } => write.lane(),
             _ => WriteLane::Session(self.session().map(str::to_owned)),
         }
@@ -383,7 +385,7 @@ impl Write {
 
     fn session(&self) -> Option<&str> {
         match self {
-            Self::Prompt { session, .. } | Self::Permission { session, .. }
+            Self::SessionJob { session, .. } | Self::Prompt { session, .. } | Self::Permission { session, .. }
             | Self::Form { session, .. } | Self::CancelForm { session, .. }
             | Self::SaveSecretForm { session, .. }
             | Self::Send { session, .. }
@@ -398,7 +400,6 @@ impl Write {
             | Self::Unarchive(session) | Self::RevertClear(session)
             | Self::RevertCommit(session) => Some(session),
             Self::Tracked { write, .. } => write.session(),
-            #[cfg(not(target_arch = "wasm32"))]
             Self::Gated { write, .. } => write.session(),
             Self::Create { .. } | Self::Start { .. } | Self::Reload | Self::OpenProject { .. } => None,
         }

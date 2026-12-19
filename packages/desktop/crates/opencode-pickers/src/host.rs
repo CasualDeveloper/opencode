@@ -161,7 +161,17 @@ pub trait PickerHost: Sized + 'static {
         pick
     }
 
-    /// What the next prompt switches the session to (`packages/app/src/composer/submit.ts`
+    /// Capture a complete selection for prompt admission and matching an untouched retry.
+    /// New sessions choose their defaults at creation, and subagents have their own picker.
+    fn prompt_choice(&self) -> (Option<String>, Option<ModelRef>) {
+        if self.picker_draft() || self.picker_subagent().is_some() {
+            return self.picked_choice();
+        }
+        let choice = self.selection();
+        ((!choice.agent.is_empty()).then_some(choice.agent), (!choice.model.id.is_empty()).then_some(choice.model))
+    }
+
+    /// What the next command switches the session to (`packages/app/src/composer/submit.ts`
     /// `applySelection`): compares the composer's displayed selection against what the server
     /// actually stores on the session (`picker_running`), never against client-side fallback
     /// defaults (`durable`). When the server session has no model pinned (`session.model = null`),

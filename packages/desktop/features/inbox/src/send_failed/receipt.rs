@@ -21,7 +21,7 @@ pub async fn read(server: &Server, session: &str, id: &str) -> Result<Receipt, W
     }
     match server.read_media_refs(&format!("/api/session/{session}/message/{id}")).await {
         Ok(value) => parse_message(&value["data"]).filter(|m| m.id() == id).map(|m| Receipt::Delivered(Box::new(m))).ok_or_else(|| "Invalid message receipt".into()),
-        Err(error) if error.status() == Some(404) => Ok(Receipt::Missing),
+        Err(error) if error.is_message_not_found() => Ok(Receipt::Missing),
         Err(error) => Err(error),
     }
 }

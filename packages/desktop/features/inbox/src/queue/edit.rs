@@ -26,6 +26,10 @@ pub struct Draft {
 }
 
 impl Draft {
+    pub(super) fn returned(text: String, files: Vec<Attachment>) -> Self {
+        Draft { caret: text.len(), entry: Entry { text, pills: Vec::new() }, files, ..Default::default() }
+    }
+
     /// Nothing to send: no words, files or paths.
     pub fn is_empty(&self) -> bool {
         self.entry.text.trim().is_empty() && self.files.is_empty() && self.paths.is_empty()
@@ -99,67 +103,58 @@ pub fn edit_queued(host: &mut dyn QueueHost, session: &str, id: &str) -> bool {
     }
     let Some(item) = host.inboxes().get(session).and_then(|i| i.queued().find(|i| i.id == id)).cloned() else { return false };
     let loaded = match model::inbox_payload(id) {
-        Some(payload) => {
-            let text = queued_text(&payload);
-            let mut files: Vec<model::Attachment> = Vec::new();
-            let mut pills: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-            let mut by_key: std::collections::HashMap<(String, String, String), String> = std::collections::HashMap::new();
-            for f in payload["files"].as_array().into_iter().flatten().filter(|f| is_composer_file(f)) {
-                let Some(att) = model::parse_attachment(f) else { continue };
-                let payload_key = f["uri"]
-                    .as_str()
-                    .or_else(|| f["source"]["uri"].as_str())
-                    .or_else(|| f["data"].as_str())
-                    .unwrap_or("")
-                    .to_owned();
-                let dedupe_key = (att.mime.clone(), att.name.clone(), payload_key);
-                let att_key = match by_key.get(&dedupe_key) {
-                    Some(existing) => existing.clone(),
-                    None => {
-                        let k = opencode_kit::prompt::inline_attachment_key(&att);
-                        by_key.insert(dedupe_key, k.clone());
-                        files.push(att);
-                        k
-                    }
-                };
-                if let (Some(start), Some(end)) = (f["mention"]["start"].as_u64(), f["mention"]["end"].as_u64())
-                    && let (Some(a), Some(b)) = (
-                        opencode_kit::mention::utf16_to_byte(&text, start as usize),
-                        opencode_kit::mention::utf16_to_byte(&text, end as usize),
-                    )
-                    && a < b
-                    && f["mention"]["text"].as_str().is_none_or(|t| t == &text[a..b])
-                {
-                    pills.push((a..b, format!("attachment:{att_key}")));
-                }
-            }
-            let paths = opencode_kit::mention::path_attachments(&payload["metadata"]).unwrap_or_default();
-            for path_att in &paths {
-                let att_key = opencode_kit::prompt::path_attachment_key(&path_att.path);
-                for m in &path_att.mentions {
-                    if let (Some(a), Some(b)) = (
-                        opencode_kit::mention::utf16_to_byte(&text, m.start),
-                        opencode_kit::mention::utf16_to_byte(&text, m.end),
-                    ) && a < b
-                        && text.get(a..b) == Some(m.text.as_str())
-                    {
-                        pills.push((a..b, format!("attachment:{att_key}")));
-                    }
-                }
-            }
-            pills.sort_by_key(|(r, _)| r.start);
-            Draft { caret: text.len(), entry: Entry { text, pills }, files, paths, ..Default::default() }
-        }
+        Some(payload) => payload_draft(&payload),
         None => {
             let files = model::user_files(id);
             let files = if files.is_empty() { item.files.clone() } else { files.to_vec() };
             let paths = opencode_kit::mention::user_path_attachments(id).to_vec();
-            Draft { caret: item.text.len(), entry: Entry { text: item.text.clone(), pills: Vec::new() }, files, paths, ..Default::default() }
+            Draft { paths, ..Draft::returned(item.text, files) }
         }
     };
     let event = Event::EditStart { id: id.to_owned(), reverted: host.has_staged_revert(session), draft: composer_draft(host), loaded };
     super::step_queue(host, session, event);
     host.queue_ops().get(session).and_then(|q| q.editing()) == Some(id)
+}
+
+pub(super) fn payload_draft(payload: &serde_json::Value) -> Draft {
+    let text = queued_text(payload);
+    let mut files = Vec::new();
+    let mut pills = Vec::new();
+    let mut by_key = std::collections::HashMap::new();
+    for f in payload["files"].as_array().into_iter().flatten().filter(|f| is_composer_file(f)) {
+        let Some(att) = model::parse_attachment(f) else { continue };
+        let payload_key = f["uri"].as_str().or_else(|| f["source"]["uri"].as_str()).or_else(|| f["data"].as_str()).unwrap_or("");
+        let dedupe_key = (att.mime.clone(), att.name.clone(), payload_key);
+        let att_key = by_key.entry(dedupe_key).or_insert_with(|| {
+            let key = opencode_kit::prompt::inline_attachment_key(&att);
+            files.push(att);
+            key
+        });
+        if let (Some(start), Some(end)) = (f["mention"]["start"].as_u64(), f["mention"]["end"].as_u64())
+            && let (Some(a), Some(b)) = (
+                opencode_kit::mention::utf16_to_byte(&text, start as usize),
+                opencode_kit::mention::utf16_to_byte(&text, end as usize),
+            )
+            && a < b
+            && f["mention"]["text"].as_str().is_none_or(|t| t == &text[a..b])
+        {
+            pills.push((a..b, format!("attachment:{att_key}")));
+        }
+    }
+    let paths = opencode_kit::mention::path_attachments(&payload["metadata"]).unwrap_or_default();
+    for path_att in &paths {
+        let att_key = opencode_kit::prompt::path_attachment_key(&path_att.path);
+        for m in &path_att.mentions {
+            if let (Some(a), Some(b)) = (
+                opencode_kit::mention::utf16_to_byte(&text, m.start),
+                opencode_kit::mention::utf16_to_byte(&text, m.end),
+            ) && a < b && text.get(a..b) == Some(m.text.as_str()) {
+                pills.push((a..b, format!("attachment:{att_key}")));
+            }
+        }
+    }
+    pills.sort_by_key(|(r, _)| r.start);
+    Draft { caret: text.len(), entry: Entry { text, pills }, files, paths, ..Default::default() }
 }
 
 /// Mod+Up: the first queued prompt goes into the composer.
@@ -392,20 +387,7 @@ pub(super) fn apply_draft_effect(host: &mut dyn QueueHost, session: &str, effect
         Effect::Restore(r) => {
             host.set_parked_draft(session, restored_draft(r.stash, r.edited, r.keep));
         }
-        Effect::Merge { text, files, paths } if shown => {
-            let merged = merged_text(&host.composer().text, &text);
-            let caret = merged.len();
-            let composer = host.composer_mut();
-            composer.replace_text(merged);
-            composer.set_caret(caret);
-            if !opencode_ui::style::touch_controls() {
-                composer.focused = true;
-            }
-            host.extend_composer_attachments(files, paths);
-        }
-        Effect::Merge { text, files, paths } => {
-            host.merge_parked_draft(session, text, files, paths);
-        }
+        Effect::Merge(draft) => host.merge_queue_draft(session, draft),
         Effect::Load(_) | Effect::Park(_) | Effect::Resume(_) => {}
         other => return Some(other),
     }

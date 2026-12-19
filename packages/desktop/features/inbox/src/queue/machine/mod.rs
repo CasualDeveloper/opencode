@@ -240,7 +240,7 @@ impl Queue {
                 if let Some(d) = self.doubt.take_if(|d| !ids.contains(&d.id))
                     && !delivered
                 {
-                    effects.push(Effect::Merge { text: d.text, files: d.files, paths: Vec::new() });
+                    effects.push(Effect::Merge(Draft::returned(d.text, d.files)));
                 }
                 effects
             }
@@ -483,7 +483,7 @@ impl Queue {
         self.moved.extend(moved.iter().cloned());
         let mut effects = self.advance(&moved, base_rows, now);
         if let Operation::Undo { text, files, .. } = active.operation {
-            effects.push(Effect::Merge { text, files, paths: Vec::new() });
+            effects.push(Effect::Merge(Draft::returned(text, files)));
         }
         effects
     }
@@ -508,7 +508,7 @@ impl Queue {
         };
         match (returned, &mut self.state) {
             (Some(prompt), State::EditingWhileMutating { edit, .. }) => merge(&mut edit.stash, prompt),
-            (Some(prompt), _) => effects.push(Effect::Merge { text: prompt.entry.text, files: prompt.files, paths: prompt.paths }),
+            (Some(prompt), _) => effects.push(Effect::Merge(prompt)),
             (None, _) => {}
         }
         effects.extend(self.advance(&[], base_rows, now));

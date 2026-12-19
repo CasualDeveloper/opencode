@@ -418,9 +418,6 @@ impl App {
                 if let Some(model) = switched {
                     self.composer_ext.pickers.note_switched(&id, model);
                 }
-                if staged {
-                    self.commit_staged_revert(&id);
-                }
             }
             Route::Draft(_) if self.live() => {
                 if !self.write(Write::Start { directory: self.draft_dir().to_owned(), prompt }) {

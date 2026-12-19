@@ -66,12 +66,8 @@ export function createSessionRows(
       pending.flatMap((item) => (item.type === "user" && item.delivery === "queue" ? [item.id] : [])),
     )
     const visible = queued.size === 0 ? messages : messages.filter((message) => !queued.has(message.id))
-    const boundary = revertBoundary()
-    // IDs don't follow the transcript: a queued or steered prompt keeps the ID it was admitted with and moves to the end
-    // on delivery, so hide from the boundary's place. Only a boundary that isn't loaded falls back to IDs.
-    const cut = boundary ? visible.findIndex((message) => message.id === boundary) : -1
     const rows = reduceSessionRows(
-      !boundary ? visible : cut === -1 ? visible.filter((message) => message.id < boundary) : visible.slice(0, cut),
+      partitionRevertMessages(visible, revertBoundary()).before,
       inputs,
       turnTokens(),
       verbosity(),
@@ -350,6 +346,27 @@ function rowKey(row: SessionRow) {
     default:
       return row satisfies never
   }
+}
+
+export function partitionRevertMessages(messages: SessionMessageInfo[], boundary?: string) {
+  if (!boundary) return { before: messages, from: [] }
+  const index = messages.findIndex((message) => message.id === boundary)
+  return index < 0 ? { before: [], from: [] } : { before: messages.slice(0, index), from: messages.slice(index) }
+}
+
+export async function loadRevertMessages(input: {
+  boundary: string
+  messages: () => SessionMessageInfo[]
+  more: () => boolean
+  loadMore: () => Promise<void>
+}): Promise<SessionMessageInfo[] | undefined> {
+  const messages = input.messages()
+  const boundary = messages.findIndex((message) => message.id === input.boundary)
+  if (boundary >= 0 && messages.slice(0, boundary).some((message) => message.type === "user" && !!message.text.trim()))
+    return messages
+  if (!input.more()) return boundary >= 0 ? messages : undefined
+  await input.loadMore()
+  return loadRevertMessages(input)
 }
 
 export function reduceSessionRows(

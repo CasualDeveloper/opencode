@@ -505,7 +505,13 @@ impl Server {
         // `POST /api/session/:id/command` runs until completion (`packages/app/src/composer/submit.ts`);
         // only prompt admission carries a cap.
         let timeout = matches!(expect, Expect::Prompt(_)).then(|| admission_timeout(body.len()));
-        let answer = self.exchange("POST", path, Some(&body), timeout, &[]).await?;
+        let post = || self.exchange("POST", path, Some(&body), timeout, &[]);
+        // Only identified prompts are idempotent. Keep a lost-response retry inside
+        // this write, before a cancellation or another send can pass it.
+        let answer = match post().await {
+            Err(e) if matches!(expect, Expect::Prompt(Some(_))) && !e.failed_for_sure() && e.transient() => post().await?,
+            result => result?,
+        };
         let status = answer.status;
         let (v, _, _) = answer.json("POST", path)?;
         let what = match (expect, v["data"]["id"].as_str()) {
@@ -553,13 +559,7 @@ impl Server {
         request
     }
 
-    /// Sends what [`Server::prepare`] made: the agent and model switches, then the prompt.
-    pub async fn send_prepared(&self, session: &str, prompt: &Prompt, request: Prepared) -> Result<Option<String>, WireError> {
-        self.apply_choice(session, prompt).await?;
-        self.post_prepared(session, prompt, request).await
-    }
-
-    /// Posts the already-prepared command or prompt body after [`Self::apply_choice`].
+    /// Posts the already-prepared command or prompt body.
     pub(crate) async fn post_prepared(&self, session: &str, prompt: &Prompt, request: Prepared) -> Result<Option<String>, WireError> {
         match request {
             Prepared::Command(body) => self.write_bytes(&format!("/api/session/{session}/command"), body, Expect::Command).await.map(|_| None),
@@ -571,9 +571,8 @@ impl Server {
         }
     }
 
-    /// Desktop's `applySelection`: a prompt that runs now (a steer, or any prompt to an idle
-    /// session) switches the session's agent, then its model, before it's admitted. A queued one
-    /// mustn't reconfigure the turn it waits behind, so it only records its choice.
+    /// Commands have their own endpoint without a selection field. A queued
+    /// command must not reconfigure the turn it waits behind.
     pub(crate) async fn apply_choice(&self, session: &str, prompt: &Prompt) -> Result<(), WireError> {
         if prompt.delivery == Some(Delivery::Queue) {
             return Ok(());

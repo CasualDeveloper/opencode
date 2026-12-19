@@ -1,6 +1,5 @@
 //! Data types for the per-session prompt queue state machine (`queue-machine.ts`).
 
-use opencode_kit::client::PathAttachment;
 use opencode_kit::model::{Attachment, Delivery};
 use opencode_kit::wire_error::WireError;
 use rune::machine::Attempt;
@@ -271,7 +270,7 @@ pub enum Effect {
     /// that prompt joins it (`edited` when the session was parked).
     Restore(Box<RestoreEdit>),
     /// Words join what the composer holds: an undone prompt's, or a failed edit's.
-    Merge { text: String, files: Vec<Attachment>, paths: Vec<PathAttachment> },
+    Merge(Draft),
     /// Restores an admitted optimistic pose strictly before advancing to the next pending operation.
     Rollback(AdmittedPose),
     Run { attempt: Attempt, operation: Operation },

@@ -34,12 +34,9 @@ pub struct Prompt {
     /// and `files` a file comment's lines; these go in `metadata.comments`.
     #[serde(alias = "quotes")]
     pub comments: Vec<crate::quote::PromptComment>,
-    /// The agent to switch the session to first (`POST …/agent`), as Desktop applies the
-    /// composer's choice; None leaves it as it is. Also kept in `metadata.agent`.
+    /// The captured composer choice. A steer applies it at admission; a queue only records it.
     pub agent: Option<String>,
-    /// The model and effort (its `variant`, empty for the model's default) to switch the session
-    /// to first (`POST …/model`, which takes them together); None leaves them as they are. Also
-    /// kept in `metadata.model`.
+    /// The selected model and effort (empty `variant` means the model's default).
     pub model: Option<model::ModelRef>,
     /// Write-only environment secrets attached to this prompt (`metadata.secrets`, names + scopes only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -197,10 +194,15 @@ impl Prompt {
             metadata.insert("agent".into(), agent.clone().into());
         }
         if let Some(m) = &self.model {
-            let mut v = serde_json::json!({ "providerID": m.provider, "modelID": m.id });
-            if !m.variant.is_empty() && m.variant != "default" {
-                v["variant"] = m.variant.clone().into();
+            let mut v = serde_json::json!({ "providerID": m.provider });
+            if !m.variant.is_empty() && m.variant != "default" { v["variant"] = m.variant.clone().into(); }
+            if self.delivery != Some(Delivery::Queue) && let Some(agent) = &self.agent {
+                let mut model = v.clone();
+                model["id"] = m.id.clone().into();
+                body["selection"] = serde_json::json!({ "agent": agent, "model": model });
             }
+            // Presentation metadata uses modelID; the admission contract uses id.
+            v["modelID"] = m.id.clone().into();
             metadata.insert("model".into(), v);
         }
         if !self.secrets.is_empty() {

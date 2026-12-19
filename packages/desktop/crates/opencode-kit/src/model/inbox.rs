@@ -557,6 +557,10 @@ impl Inbox {
         since >= self.last_list_since && (since == 0 || since >= self.reads_floor_rev)
     }
 
+    pub fn invalidate_listing(&mut self) {
+        self.last_list_since = self.bump_revision();
+    }
+
     /// Merges a server inbox listing whose read started at `since`, updating only items, notices,
     /// and compaction state untouched since `since` and respecting terminal tombstones newer than
     /// `since`. Returns items that were present before the merge and dropped by it.

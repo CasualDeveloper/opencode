@@ -209,8 +209,25 @@ export const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       at: SessionRunner.Position,
     ): Effect.fn.Return<void, SessionRunner.RunError> {
-      const session = yield* store.get(sessionID)
-      if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
+      // Staging shares this lock, so a drain cannot read through an in-flight snapshot restore.
+      const session = yield* inbox.serialized(
+        sessionID,
+        Effect.gen(function* () {
+          const current = yield* store.get(sessionID)
+          if (!current) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
+          if (!current.revert) return current
+          // A forced resume or a wake claimed during staging still owes a drain after clear.
+          // Return it before a replacement can commit, serialized with Stop's silence.
+          yield* db
+            .transaction(() =>
+              Effect.suspend(() =>
+                interruption(sessionID) === undefined ? SessionDoorbell.ring(db, sessionID) : Effect.void,
+              ),
+            )
+            .pipe(Effect.orDie)
+        }),
+      )
+      if (!session) return
       const result = yield* Effect.gen(function* () {
         const subagentJoin = Option.match(yield* Effect.serviceOption(Flag.Service), {
           onNone: () => false,

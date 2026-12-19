@@ -333,7 +333,7 @@ impl SendFailedHost for App {
     }
 
     fn picked_choice(&self) -> (Option<String>, Option<ModelRef>) {
-        crate::pickers::PickerHost::picked_choice(self)
+        crate::pickers::PickerHost::prompt_choice(self)
     }
 
     fn on_send_result(&mut self, id: &str, result: SendResult) {

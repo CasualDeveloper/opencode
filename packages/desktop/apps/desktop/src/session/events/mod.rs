@@ -273,11 +273,19 @@ impl App {
 
     fn apply_transcript_event(&mut self, ty: &str, data: &Value, sid: &str, now: i64) -> (bool, bool) {
         let is_running = rune::Tracked::untracked(&self.running).contains(sid);
+        let committing = (ty == "session.revert.committed").then(|| rune::Tracked::untracked(&self.unsent));
         let Some(((applied, reread), child_summary)) = self.transcript_edits.edit_event_with_gap(&mut self.transcripts, sid, ty, data, is_running, |t, gapped| {
+            // A replacement can be painted behind the old boundary before the
+            // commit event. It belongs to the new history, not the clipped tail.
+            let echoes = committing.map(|log| crate::send_failed::lift_unresolved_echoes(log, t, &[])).unwrap_or_default();
             let (dirty, reread) = match gapped {
                 Some(gapped) => t.apply_caught_from(ty, data, now, gapped),
                 None => (t.apply_from(ty, data, now), false),
             };
+            if !echoes.is_empty() {
+                t.messages.extend(echoes);
+                t.bump_structural_rev();
+            }
             (dirty, (dirty.is_some(), reread))
         }) else {
             return (false, false);
@@ -541,8 +549,11 @@ impl App {
         if ty == "session.revert.committed" {
             if let Some(to) = data["to"].as_str() {
                 self.note_unloaded_revert(sid, to);
-                if let Some(inbox) = self.inboxes.get_mut(sid) && !inbox.items.is_empty() {
-                    changed |= inbox.retain_items(|i| i.id.as_str() < to);
+                // Pending IDs can predate their place in the transcript. The server
+                // clips by enqueue sequence; only its post-commit listing knows which
+                // rows survived. Reject reads started before that cut.
+                if let Some(inbox) = self.inboxes.get_mut(sid) {
+                    inbox.invalidate_listing();
                     reread_inbox = true;
                 }
             }

@@ -399,8 +399,9 @@ fn wait_after_create(inbox_tx: &Sender<Incoming>, wake: &Waker, info: &crate::mo
 fn wait_after_create(_inbox_tx: &Sender<Incoming>, _wake: &Waker, _info: &crate::model::SessionInfo) {}
 
 /// Whether a held write may go: its gate's answer (`false` when the gate is gone), or at once.
-fn released(gate: &mut Option<std::sync::mpsc::Receiver<bool>>) -> bool {
-    gate.take().is_none_or(|g| g.recv().unwrap_or(false))
+async fn released(gate: &mut Option<futures_channel::oneshot::Receiver<bool>>) -> bool {
+    let Some(gate) = gate.take() else { return true };
+    gate.await.unwrap_or(false)
 }
 
 fn fail_msg(prompt_id: Option<(String, String)>, error: WireError) -> Incoming {
@@ -501,16 +502,12 @@ where
 }
 
 async fn handle_write(w: Write, server: Server, inbox_tx: Sender<Incoming>, wake: Waker) -> ControlFlow<()> {
-    #[cfg(not(target_arch = "wasm32"))]
     let (mut gate, w) = match w {
         Write::Gated { gate, write } => (Some(gate), *write),
         w => (None, w),
     };
-    #[cfg(target_arch = "wasm32")]
-    let mut gate: Option<std::sync::mpsc::Receiver<bool>> = None;
-    // Every gated write but a plain send waits for its row first: they change the server
-    // before they post the prompt (a session made, a revert committed).
-    if !matches!(w, Write::Send { .. }) && !released(&mut gate) {
+    // Only a plain send prepares while its outbox row becomes durable.
+    if !matches!(w, Write::Send { .. }) && !released(&mut gate).await {
         return ControlFlow::Continue(());
     }
     let (ticket, w) = match w {
@@ -544,6 +541,10 @@ async fn handle_write(w: Write, server: Server, inbox_tx: Sender<Incoming>, wake
         _ => None,
     };
     let result = match w {
+        Write::SessionJob { run, .. } => {
+            run(Some(server)).await;
+            return ControlFlow::Continue(());
+        }
         Write::Prompt { session, text } => server.send_prompt(&session, &text).await,
         Write::Permission { session, request, decision } => server.reply_permission(&session, &request, &decision).await,
         Write::Form { session, form, answer, directory } => server.reply_form_in(&session, &form, answer, directory.as_deref()).await,
@@ -567,7 +568,7 @@ async fn handle_write(w: Write, server: Server, inbox_tx: Sender<Incoming>, wake
         Write::Send { session, prompt } => {
             // A send makes its request while its row commits, and posts it once it has.
             let request = server.prepare(&session, &prompt).await;
-            if !released(&mut gate) {
+            if !released(&mut gate).await {
                 return ControlFlow::Continue(());
             }
             if prompt.command.is_some() && ticket.is_none() {
@@ -672,7 +673,6 @@ async fn handle_write(w: Write, server: Server, inbox_tx: Sender<Incoming>, wake
         Write::SendFromRevert { session, prompt } => server.send_from_revert(&session, &prompt).await.map(|_| ()),
         Write::Fork { session, before } => server.fork_session(&session, before.as_deref()).await.map(|session| forked = Some(session)),
         Write::Tracked { .. } => Err("a tracked write can't track another".into()),
-        #[cfg(not(target_arch = "wasm32"))]
         Write::Gated { .. } => Err("a gated write can't hold another".into()),
     };
     let finish = |msg: Incoming| if inbox_tx.send(msg).is_err() { ControlFlow::Break(()) } else { wake(); ControlFlow::Continue(()) };

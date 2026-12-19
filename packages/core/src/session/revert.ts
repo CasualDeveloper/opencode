@@ -4,7 +4,6 @@ import { and, asc, eq, gt } from "drizzle-orm"
 import { Effect } from "effect"
 import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
-import { Instance } from "../instance/service.js"
 import { RelativePath } from "../schema.js"
 import { Snapshot } from "../snapshot.js"
 import { SessionEvent } from "./event.js"
@@ -27,64 +26,55 @@ export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
   /** Runs after validating `messageID` and before capturing or restoring files. */
   beforeRestore?: Effect.Effect<void>
 }) {
-  const instances = yield* Instance.Service
   const database = yield* Database.Service
   const bus = yield* Bus.Service
-
-  return yield* Effect.gen(function* () {
-    const revertFiles = input.files !== false
-    const next = yield* plan(database.db, {
-      sessionID: input.session.id,
-      messageID: input.messageID,
-      files: revertFiles,
-    })
-    if (input.beforeRestore !== undefined) yield* input.beforeRestore
-    const snapshot = yield* Snapshot.Service
-    const original = revertFiles
-      ? (input.session.revert?.snapshot ?? (yield* snapshot.capture()))
-      : input.session.revert?.snapshot
-    const restore = new Map<RelativePath, Snapshot.ID>()
-    if (original) {
-      for (const file of input.session.revert?.files ?? []) restore.set(RelativePath.make(file.file), original)
-    }
-    if (revertFiles) for (const [file, tree] of next) restore.set(file, tree)
-    if (restore.size) yield* snapshot.restore({ files: restore })
-    const files =
-      revertFiles && original
-        ? yield* snapshot.diff({
-            from: original,
-            to: (yield* snapshot.capture()) ?? original,
-            paths: Array.from(next.keys()),
-          })
-        : []
-    const revert = {
-      messageID: input.messageID,
-      snapshot: revertFiles ? original : undefined,
-      files,
-    } satisfies SessionSchema.Info["revert"]
-    yield* bus.publish(SessionEvent.RevertEvent.Staged, {
-      sessionID: input.session.id,
-      revert,
-    })
-    return revert
-  }).pipe(instances.provide(input.session))
+  const revertFiles = input.files !== false
+  const next = yield* plan(database.db, {
+    sessionID: input.session.id,
+    messageID: input.messageID,
+    files: revertFiles,
+  })
+  if (input.beforeRestore !== undefined) yield* input.beforeRestore
+  const snapshot = yield* Snapshot.Service
+  const original = revertFiles
+    ? (input.session.revert?.snapshot ?? (yield* snapshot.capture()))
+    : input.session.revert?.snapshot
+  const restore = new Map<RelativePath, Snapshot.ID>()
+  if (original) {
+    for (const file of input.session.revert?.files ?? []) restore.set(RelativePath.make(file.file), original)
+  }
+  if (revertFiles) for (const [file, tree] of next) restore.set(file, tree)
+  if (restore.size) yield* snapshot.restore({ files: restore })
+  const files =
+    revertFiles && original
+      ? yield* snapshot.diff({
+          from: original,
+          to: (yield* snapshot.capture()) ?? original,
+          paths: Array.from(next.keys()),
+        })
+      : []
+  const revert = {
+    messageID: input.messageID,
+    snapshot: revertFiles ? original : undefined,
+    files,
+  } satisfies SessionSchema.Info["revert"]
+  yield* bus.publish(SessionEvent.RevertEvent.Staged, {
+    sessionID: input.session.id,
+    revert,
+  })
+  return revert
 })
 
 export const clear = Effect.fn("SessionRevert.clear")(function* (session: SessionSchema.Info) {
-  const instances = yield* Instance.Service
   const bus = yield* Bus.Service
-  yield* Effect.gen(function* () {
-    const snapshot = yield* Snapshot.Service
-    if (!session.revert) return
-    const original = session.revert.snapshot
-    if (original)
-      yield* snapshot.restore({
-        files: new Map((session.revert.files ?? []).map((file) => [RelativePath.make(file.file), original])),
-      })
-    yield* bus.publish(SessionEvent.RevertEvent.Cleared, {
-      sessionID: session.id,
+  const snapshot = yield* Snapshot.Service
+  if (!session.revert) return
+  const original = session.revert.snapshot
+  if (original)
+    yield* snapshot.restore({
+      files: new Map((session.revert.files ?? []).map((file) => [RelativePath.make(file.file), original])),
     })
-  }).pipe(instances.provide(session))
+  yield* bus.publish(SessionEvent.RevertEvent.Cleared, { sessionID: session.id })
 })
 
 export const commit = Effect.fn("SessionRevert.commit")(function* (bus: Bus.Interface, session: SessionSchema.Info) {

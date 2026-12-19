@@ -10,8 +10,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value, json};
 
-use super::{Prompt, Server, list, message_id};
-use crate::wire_error::WireError;
+use super::{Expect, Prompt, Server, encode_component, list, message_id};
+use crate::model::{Attachment, media_hash};
+use crate::wire_error::{WireError, WireKind};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Withdrawal {
+    Withdrawn,
+    Delivered,
+}
 
 /// How far a rewrite got (`MutationProgress` and the `mutation.*` events).
 #[derive(Clone, Debug, PartialEq)]
@@ -41,21 +48,63 @@ impl Server {
         self.read_media_refs(&format!("/api/session/{session}/inbox")).await.map(|v| list(&v))
     }
 
-    /// Whether the server holds prompt `id`: in the inbox, or delivered among the newest messages.
-    async fn holds_prompt(&self, session: &str, id: &str) -> bool {
-        if self.inbox_items(session).await.is_ok_and(|items| items.iter().any(|i| i["id"] == id)) {
-            return true;
+    /// A DELETE also succeeds when delivery won. Only the exact message's typed
+    /// not-found response proves that the composer may take the prompt back.
+    pub async fn withdraw(&self, session: &str, id: &str) -> Result<Withdrawal, WireError> {
+        if let Err(error) = self.cancel_inbox(session, id).await {
+            if !error.transient() { return Err(error); }
+            // Cancellation is idempotent, including a lost acknowledgement.
+            self.cancel_inbox(session, id).await?;
         }
-        self.read_message_page(&format!("/api/session/{session}/message?limit=20&order=desc"), true, false)
-            .await
-            .is_ok_and(|(p, _)| p.stubs.iter().any(|s| s.id == id))
+        self.delivery_receipt(session, id).await
+    }
+
+    async fn delivery_receipt(&self, session: &str, id: &str) -> Result<Withdrawal, WireError> {
+        let path = format!("/api/session/{}/message/{}", encode_component(session), encode_component(id));
+        match self.read_media_refs(&path).await {
+            Ok(v) if v["data"]["id"] == id => Ok(Withdrawal::Delivered),
+            Ok(_) => Err(WireError::new("GET", &path, WireKind::Shape("wrong message receipt".into()))),
+            Err(error) if error.is_message_not_found() => Ok(Withdrawal::Withdrawn),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A cancellation or commit can release the last blob reference. Carry the
+    /// bytes in the returned draft and in any payload the removal toast can re-admit.
+    pub async fn pin_files(&self, files: &mut [Attachment], payload: Option<&mut Value>) -> Result<(), WireError> {
+        let mut pinned = HashMap::new();
+        for file in files {
+            if let Some(hash) = file.media.take() {
+                let bytes = self.media(&hash).await?;
+                file.bytes = bytes.into();
+                pinned.insert(hash, file.bytes.clone());
+            }
+        }
+        if let Some(rows) = payload.and_then(|p| p.get_mut("files")).and_then(Value::as_array_mut) {
+            for file in rows {
+                let Some(hash) = file["uri"].as_str().and_then(media_hash) else { continue };
+                let bytes = match pinned.get(hash) {
+                    Some(bytes) => bytes.clone(),
+                    None => self.media(hash).await?.into(),
+                };
+                let mime = file["mime"].as_str().unwrap_or("application/octet-stream");
+                file["uri"] = super::data_url(mime, &bytes).into();
+            }
+        }
+        Ok(())
+    }
+
+    /// Delivery can move the prompt between these reads; check the inbox first.
+    async fn holds_prompt(&self, session: &str, id: &str) -> bool {
+        let listed = self.inbox_items(session).await.is_ok_and(|items| items.iter().any(|i| i["id"] == id));
+        listed || self.delivery_receipt(session, id).await == Ok(Withdrawal::Delivered)
     }
 
     /// Admits `body` under `id` (`data.session.prompt`).
     async fn admit(&self, session: &str, id: &str, body: &Value) -> Result<(), WireError> {
         let mut body = body.clone();
         body["id"] = id.into();
-        self.write("POST", &format!("/api/session/{session}/prompt"), Some(body)).await.map(|_| ())
+        self.write_bytes(&format!("/api/session/{session}/prompt"), body.to_string().into_bytes(), Expect::Prompt(Some(id))).await.map(|_| ())
     }
 
     /// Re-admits the session's queued prompts from the first that moves, in `order` (the server's
@@ -88,7 +137,10 @@ impl Server {
         };
         let original = replace.map(|r| r.original.as_str());
         // An edited prompt delivered meanwhile is no longer queued; fail so the edit draft stays.
-        if ordered.len() != current.len() || original.is_some_and(|o| !current.iter().any(|i| i["id"] == o)) {
+        if ordered.len() != current.len()
+            || order.is_some_and(|ids| ids.len() != current.len() || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len())
+            || original.is_some_and(|o| !current.iter().any(|i| i["id"] == o))
+        {
             return Err("Queued prompts changed before reordering".into());
         }
         let Some(changed) = ordered.iter().enumerate().position(|(k, i)| i["id"] != current[k]["id"] || original.is_some_and(|o| i["id"] == o)) else {
@@ -188,7 +240,7 @@ impl Server {
         progress: &mut (dyn FnMut(Progress) + Send),
     ) {
         for id in replacements {
-            if self.cancel_inbox(session, id).await.is_ok() {
+            if self.withdraw(session, id).await == Ok(Withdrawal::Withdrawn) {
                 progress(Progress::Hidden(id.clone()));
             }
         }
@@ -239,25 +291,20 @@ impl Server {
         // Every copy is in, so the originals must go, however long that takes, or the queue
         // holds both.
         progress(Progress::Committed);
-        if replace.is_some() {
-            progress(Progress::Admitted);
-        }
         // An edit cancels last first: the strip shows each original until it goes, so its copies
         // never show out of order.
-        if replace.is_some() {
-            for item in current[changed..].iter().rev() {
-                let id = id_of(item);
-                self.cancel_inbox(session, &id).await?;
-                progress(Progress::Hidden(id));
-            }
-        } else {
-            for item in &current[changed..] {
-                let id = id_of(item);
-                self.cancel_inbox(session, &id).await?;
-                progress(Progress::Hidden(id));
-            }
+        let copies: HashMap<_, _> = moved.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
+        let mut result = Ok(());
+        let suffix = &current[changed..];
+        for index in 0..suffix.len() {
+            let item = suffix[if replace.is_some() { suffix.len() - 1 - index } else { index }];
+            let original = id_of(item);
+            let edited = replace.is_some_and(|r| r.original == original);
+            // Finish every pair even if a previous cancellation failed.
+            let settled = self.retire_original(session, &original, copies[original.as_str()], edited, progress).await;
+            result = result.and(settled);
         }
-        Ok(())
+        result
     }
 
     /// A steered edit: `admission` steers under `id` in place of `original`, which then goes. An
@@ -283,13 +330,31 @@ impl Server {
         {
             return Err(e);
         }
-        progress(Progress::Admitted);
-        // Cancelling is a no-op once the original is gone, so one retry is safe.
-        if self.cancel_inbox(session, original).await.is_err() {
-            self.cancel_inbox(session, original).await?;
+        self.retire_original(session, original, id, true, progress).await
+    }
+
+    /// Delivery can win after the initial listing. Compensate only this pair,
+    /// and never return an edit as unsent if its replacement may have run.
+    async fn retire_original(&self, session: &str, original: &str, id: &str, edited: bool, progress: &mut (dyn FnMut(Progress) + Send)) -> Result<(), WireError> {
+        match self.withdraw(session, original).await {
+            Ok(Withdrawal::Withdrawn) => {
+                if edited { progress(Progress::Admitted); }
+                progress(Progress::Hidden(original.to_owned()));
+                Ok(())
+            }
+            Ok(Withdrawal::Delivered) => {
+                if self.withdraw(session, id).await == Ok(Withdrawal::Withdrawn) {
+                    progress(Progress::Hidden(id.to_owned()));
+                } else if edited {
+                    progress(Progress::Admitted);
+                }
+                Err("Queued prompt was delivered during the change".into())
+            }
+            Err(error) => {
+                if edited { progress(Progress::Admitted); }
+                Err(error)
+            }
         }
-        progress(Progress::Hidden(original.to_owned()));
-        Ok(())
     }
 }
 
@@ -334,6 +399,9 @@ fn copy(payload: &Value) -> Value {
 
 fn file_input(file: &Value, mention: Option<Value>) -> Value {
     let mut v = json!({ "uri": stored_uri(file) });
+    if !file["source"].is_null() {
+        v["source"] = file["source"].clone();
+    }
     // Prod uses `Schema.optionalKey` for `name`, rejecting explicit `null` with HTTP 400.
     if !file["name"].is_null() {
         v["name"] = file["name"].clone();
@@ -347,15 +415,13 @@ fn file_input(file: &Value, mention: Option<Value>) -> Value {
     v
 }
 
-/// A stored file re-admits by the URI it came from, so a `file://` reference keeps its
-/// provenance instead of turning into an inline snapshot (`storedFileUri`).
+/// Re-admit the captured bytes, not whatever occupies the original path now.
+/// `file_input` preserves that path as source metadata.
 fn stored_uri(file: &Value) -> String {
-    if file["source"]["type"] == "uri"
-        && let Some(uri) = file["source"]["uri"].as_str()
-    {
+    if let Some(uri) = file["uri"].as_str() {
         return uri.to_owned();
     }
-    if let Some(uri) = file["uri"].as_str() {
+    if file["data"].is_null() && let Some(uri) = file["source"]["uri"].as_str() {
         return uri.to_owned();
     }
     format!("data:{};base64,{}", file["mime"].as_str().unwrap_or_default(), file["data"].as_str().unwrap_or_default())
